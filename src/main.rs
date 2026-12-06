@@ -1,0 +1,596 @@
+#![deny(clippy::all)]
+#![warn(clippy::pedantic)]
+
+mod adblock;
+mod chrome;
+mod delegate;
+
+use std::cell::RefCell;
+use std::fmt::Write as _;
+use std::rc::Rc;
+use std::time::Instant;
+
+use dpi::PhysicalSize;
+use egui_glow::EguiGlow;
+use euclid::Scale;
+use http_body_util::{BodyExt as _, Empty, Limited};
+use hyper::body::Bytes;
+use hyper_rustls::HttpsConnectorBuilder;
+use hyper_util::client::legacy::Client;
+use hyper_util::rt::TokioExecutor;
+use servo::{
+    Code, DevicePoint, EventLoopWaker, InputEvent, JSValue, Key, KeyState, KeyboardEvent, Location,
+    Modifiers, MouseButton as ServoMouseButton, MouseButtonAction, MouseButtonEvent,
+    MouseMoveEvent, NamedKey, OffscreenRenderingContext, Preferences, RenderingContext, Servo,
+    ServoBuilder, WebViewBuilder, WheelDelta, WheelEvent, WheelMode, WindowRenderingContext,
+};
+use url::Url;
+use winit::application::ApplicationHandler;
+use winit::event::{ElementState, KeyEvent, MouseButton, MouseScrollDelta, WindowEvent};
+use winit::event_loop::{ActiveEventLoop, EventLoop, EventLoopProxy};
+use winit::keyboard::{Key as WinitKey, ModifiersState, NamedKey as WinitNamedKey};
+use winit::raw_window_handle::{HasDisplayHandle, HasWindowHandle};
+use winit::window::{Window, WindowId};
+
+use crate::chrome::{ChromeAction, TOOLBAR_HEIGHT};
+use crate::delegate::{BrowserState, GhostDelegate, GhostServoDelegate, ScrollInfo};
+
+const HOME_URL: &str = "https://duckduckgo.com";
+const MAX_SOURCE_BYTES: usize = 2 * 1024 * 1024;
+
+fn harden_process() {
+    // SAFETY: Called once at process startup before spawning any threads.
+    unsafe {
+        std::env::set_var("TMPDIR", "/dev/shm");
+        std::env::set_var("MESA_SHADER_CACHE_DISABLE", "true");
+        std::env::set_var("__GL_SHADER_DISK_CACHE", "0");
+    }
+    #[cfg(unix)]
+    unsafe {
+        let zero = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+        libc::setrlimit(libc::RLIMIT_CORE, &raw const zero);
+        #[cfg(target_os = "linux")]
+        libc::prctl(libc::PR_SET_DUMPABLE, 0);
+        let mut lim = zero;
+        let flags = if libc::getrlimit(libc::RLIMIT_MEMLOCK, &raw mut lim) == 0
+            && lim.rlim_cur == libc::RLIM_INFINITY
+        {
+            libc::MCL_CURRENT | libc::MCL_FUTURE
+        } else {
+            libc::MCL_CURRENT
+        };
+        libc::mlockall(flags);
+    }
+}
+
+fn percent_encode(bytes: &[u8], space_plus: bool) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) {
+            out.push(char::from(b));
+        } else if space_plus && b == b' ' {
+            out.push('+');
+        } else {
+            let _ = write!(out, "%{b:02X}");
+        }
+    }
+    out
+}
+
+fn parse_input(raw: &str) -> Url {
+    let s = raw.trim();
+    if s.is_empty() {
+        return Url::parse(HOME_URL).expect("valid home URL");
+    }
+    if let Ok(mut u) = Url::parse(s) {
+        if u.scheme() == "http" {
+            let _ = u.set_scheme("https");
+            return u;
+        }
+        if matches!(u.scheme(), "https" | "about" | "data") {
+            return u;
+        }
+    }
+    if !s.contains(char::is_whitespace)
+        && (s.contains('.') || s == "localhost")
+        && let Ok(u) = Url::parse(&format!("https://{s}"))
+    {
+        return u;
+    }
+    let encoded = percent_encode(s.as_bytes(), true);
+    Url::parse(&format!("https://duckduckgo.com/?q={encoded}")).expect("valid search URL")
+}
+
+fn build_servo(waker: Waker) -> Servo {
+    let prefs = Preferences {
+        network_use_webpki_roots: true,
+        network_enforce_tls_enabled: true,
+        network_enforce_tls_localhost: true,
+        network_enforce_tls_onion: true,
+        ..Preferences::default()
+    };
+    let servo = ServoBuilder::default()
+        .preferences(prefs)
+        .event_loop_waker(Box::new(waker))
+        .build();
+    servo.set_delegate(Rc::new(GhostServoDelegate));
+    servo
+}
+
+fn fetch_source_https(url: &Url) -> Result<Vec<u8>, String> {
+    if url.scheme() != "https" {
+        return Err("Blocked: HTTPS-only mode refuses non-HTTPS source fetch.".into());
+    }
+    if url.host_str().is_some_and(adblock::is_blocked) {
+        return Err("Blocked by built-in adblocker.".into());
+    }
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| format!("runtime error: {e}"))?;
+    rt.block_on(async {
+        let https = HttpsConnectorBuilder::new()
+            .with_webpki_roots()
+            .https_only()
+            .enable_http1()
+            .enable_http2()
+            .build();
+        let client: Client<_, Empty<Bytes>> = Client::builder(TokioExecutor::new()).build(https);
+        let uri: hyper::Uri = url.as_str().parse().map_err(|e| format!("bad URL: {e}"))?;
+        let resp = client.get(uri).await.map_err(|e| format!("fetch failed: {e}"))?;
+        let collected = Limited::new(resp.into_body(), MAX_SOURCE_BYTES)
+            .collect()
+            .await
+            .map_err(|e| format!("read failed (2 MiB limit): {e}"))?;
+        Ok(collected.to_bytes().to_vec())
+    })
+}
+
+enum AppEvent {
+    Wake,
+    OpenSource { title: String, data_url: Url },
+}
+
+#[derive(Clone)]
+struct Waker(EventLoopProxy<AppEvent>);
+
+impl EventLoopWaker for Waker {
+    fn clone_box(&self) -> Box<dyn EventLoopWaker> {
+        Box::new(self.clone())
+    }
+    fn wake(&self) {
+        let _ = self.0.send_event(AppEvent::Wake);
+    }
+}
+
+// Field order ensures safe reverse GPU teardown: WebViews -> Servo -> EguiGlow -> GL ctx -> Window.
+struct Running {
+    delegate: Rc<GhostDelegate>,
+    state: Rc<RefCell<BrowserState>>,
+    servo: Servo,
+    egui: EguiGlow,
+    ctx: Rc<OffscreenRenderingContext>,
+    window: Rc<Window>,
+    waker: Waker,
+    mods: ModifiersState,
+    mouse: DevicePoint,
+    cursor_y: f64,
+}
+
+impl Running {
+    #[expect(clippy::cast_possible_truncation)]
+    fn spawn_tab(&self, url: Url, title: Option<String>) {
+        let wv = WebViewBuilder::new(&self.servo, self.ctx.clone())
+            .url(url.clone())
+            .hidpi_scale_factor(Scale::new(self.window.scale_factor() as f32))
+            .delegate(self.delegate.clone())
+            .build();
+        self.state.borrow_mut().push_tab(wv, url, title);
+        self.window.request_redraw();
+    }
+
+    fn spawn_source_tab(&self, url: Url) {
+        let proxy = self.waker.0.clone();
+        let title = format!("source: {}", url.host_str().unwrap_or("page"));
+        std::thread::spawn(move || {
+            let body = match fetch_source_https(&url) {
+                Ok(bytes) => bytes,
+                Err(msg) => msg.into_bytes(),
+            };
+            let encoded = percent_encode(&body, false);
+            if let Ok(data_url) = Url::parse(&format!("data:text/plain;charset=utf-8,{encoded}")) {
+                let _ = proxy.send_event(AppEvent::OpenSource { title, data_url });
+            }
+        });
+    }
+
+    #[expect(clippy::cast_possible_truncation)]
+    fn probe_scroll(&self) {
+        let Some(wv) = self.state.borrow().active_tab().map(|t| t.webview.clone()) else {
+            return;
+        };
+        let state = self.state.clone();
+        let window = self.window.clone();
+        let target = wv.clone();
+        wv.evaluate_javascript(
+            "[window.scrollY, document.documentElement.scrollHeight, window.innerHeight]",
+            move |res| {
+                if let Ok(JSValue::Array(vals)) = res
+                    && let [JSValue::Number(y), JSValue::Number(sh), JSValue::Number(vh)] =
+                        vals.as_slice()
+                {
+                    let mut s = state.borrow_mut();
+                    if let Some(tab) = s.tabs.iter_mut().find(|t| t.webview == target) {
+                        tab.scroll = Some(ScrollInfo {
+                            y: *y as f32,
+                            scroll_h: *sh as f32,
+                            view_h: *vh as f32,
+                            updated_at: Instant::now(),
+                        });
+                    }
+                    window.request_redraw();
+                }
+            },
+        );
+    }
+
+    fn panic_nuke(&mut self) {
+        self.state.borrow_mut().context_menu = None;
+        self.state.borrow_mut().tabs.clear();
+        self.servo = build_servo(self.waker.clone());
+        self.spawn_tab(parse_input(HOME_URL), None);
+    }
+
+    fn apply_actions(&self, actions: Vec<ChromeAction>) {
+        for action in actions {
+            match action {
+                ChromeAction::Navigate(raw) => {
+                    let url = parse_input(&raw);
+                    let mut s = self.state.borrow_mut();
+                    let idx = s.active;
+                    if let Some(tab) = s.tabs.get_mut(idx) {
+                        tab.url = url.clone();
+                        tab.webview.load(url);
+                    }
+                }
+                ChromeAction::Back => {
+                    if let Some(t) = self.state.borrow().active_tab() {
+                        t.webview.go_back(1);
+                    }
+                }
+                ChromeAction::Forward => {
+                    if let Some(t) = self.state.borrow().active_tab() {
+                        t.webview.go_forward(1);
+                    }
+                }
+                ChromeAction::Reload => {
+                    if let Some(t) = self.state.borrow().active_tab() {
+                        t.webview.reload();
+                    }
+                }
+                ChromeAction::Home => {
+                    if let Some(t) = self.state.borrow().active_tab() {
+                        t.webview.load(parse_input(HOME_URL));
+                    }
+                }
+                ChromeAction::NewTab => self.spawn_tab(parse_input(HOME_URL), None),
+                ChromeAction::OpenNewTab(url) => self.spawn_tab(url, None),
+                ChromeAction::ViewSource(url) => self.spawn_source_tab(url),
+                ChromeAction::SwitchTab(i) => self.state.borrow_mut().switch_tab(i),
+                ChromeAction::CloseTab(i) => {
+                    if self.state.borrow_mut().close_tab(i) {
+                        self.spawn_tab(parse_input(HOME_URL), None);
+                    }
+                }
+                ChromeAction::Resize(size) => {
+                    if let Some(t) = self.state.borrow().active_tab() {
+                        t.webview.resize(size);
+                    }
+                }
+            }
+        }
+    }
+
+    fn handle_shortcut(&mut self, event: &KeyEvent) -> bool {
+        if event.state != ElementState::Pressed {
+            return false;
+        }
+        if matches!(event.logical_key, WinitKey::Named(WinitNamedKey::Escape))
+            && self.state.borrow().context_menu.is_some()
+        {
+            self.state.borrow_mut().context_menu = None;
+            self.window.request_redraw();
+            return true;
+        }
+        let cmd = self.mods.control_key() || self.mods.super_key();
+        match &event.logical_key {
+            WinitKey::Character(c) if cmd && c.eq_ignore_ascii_case("l") => {
+                let mut s = self.state.borrow_mut();
+                s.focus_url = true;
+                s.select_url = true;
+            }
+            WinitKey::Character(c) if cmd && c.eq_ignore_ascii_case("t") => {
+                self.spawn_tab(parse_input(HOME_URL), None);
+            }
+            WinitKey::Character(c) if cmd && c.eq_ignore_ascii_case("w") => {
+                let idx = self.state.borrow().active;
+                if self.state.borrow_mut().close_tab(idx) {
+                    self.spawn_tab(parse_input(HOME_URL), None);
+                }
+            }
+            WinitKey::Character(c) if cmd && c.eq_ignore_ascii_case("r") => {
+                self.apply_actions(vec![ChromeAction::Reload]);
+            }
+            WinitKey::Named(WinitNamedKey::F5) => self.apply_actions(vec![ChromeAction::Reload]),
+            WinitKey::Named(WinitNamedKey::ArrowLeft) if self.mods.alt_key() => {
+                self.apply_actions(vec![ChromeAction::Back]);
+            }
+            WinitKey::Named(WinitNamedKey::ArrowRight) if self.mods.alt_key() => {
+                self.apply_actions(vec![ChromeAction::Forward]);
+            }
+            WinitKey::Named(WinitNamedKey::Delete)
+                if self.mods.control_key() && self.mods.shift_key() =>
+            {
+                self.panic_nuke();
+            }
+            _ => return false,
+        }
+        self.window.request_redraw();
+        true
+    }
+}
+
+fn to_servo_key(event: &KeyEvent, mods: ModifiersState) -> KeyboardEvent {
+    let key = match &event.logical_key {
+        WinitKey::Character(s) => Key::Character(s.to_string()),
+        WinitKey::Named(WinitNamedKey::Space) => Key::Character(" ".into()),
+        WinitKey::Named(n) => Key::Named(match n {
+            WinitNamedKey::Enter => NamedKey::Enter,
+            WinitNamedKey::Backspace => NamedKey::Backspace,
+            WinitNamedKey::Tab => NamedKey::Tab,
+            WinitNamedKey::Escape => NamedKey::Escape,
+            WinitNamedKey::Delete => NamedKey::Delete,
+            WinitNamedKey::Home => NamedKey::Home,
+            WinitNamedKey::End => NamedKey::End,
+            WinitNamedKey::PageUp => NamedKey::PageUp,
+            WinitNamedKey::PageDown => NamedKey::PageDown,
+            WinitNamedKey::ArrowUp => NamedKey::ArrowUp,
+            WinitNamedKey::ArrowDown => NamedKey::ArrowDown,
+            WinitNamedKey::ArrowLeft => NamedKey::ArrowLeft,
+            WinitNamedKey::ArrowRight => NamedKey::ArrowRight,
+            _ => NamedKey::Unidentified,
+        }),
+        _ => Key::Named(NamedKey::Unidentified),
+    };
+    let mut m = Modifiers::empty();
+    m.set(Modifiers::CONTROL, mods.control_key());
+    m.set(Modifiers::SHIFT, mods.shift_key());
+    m.set(Modifiers::ALT, mods.alt_key());
+    m.set(Modifiers::META, mods.super_key());
+    let state = if event.state == ElementState::Pressed {
+        KeyState::Down
+    } else {
+        KeyState::Up
+    };
+    KeyboardEvent::new_without_event(state, key, Code::Unidentified, Location::Standard, m, false, false)
+}
+
+enum App {
+    Initial(Waker),
+    Running(Box<Running>),
+    Closed,
+}
+
+impl ApplicationHandler<AppEvent> for App {
+    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+        let Self::Initial(waker) = self else { return };
+        let window = Rc::new(
+            event_loop
+                .create_window(
+                    Window::default_attributes()
+                        .with_title("GhostFrame [RAM-ONLY]")
+                        .with_inner_size(PhysicalSize::new(1280, 800)),
+                )
+                .expect("window"),
+        );
+        let win_ctx = Rc::new(
+            WindowRenderingContext::new(
+                event_loop.display_handle().expect("display"),
+                window.window_handle().expect("handle"),
+                window.inner_size(),
+            )
+            .expect("rendering context"),
+        );
+        let _ = win_ctx.make_current();
+        let ctx = Rc::new(win_ctx.offscreen_context(window.inner_size()));
+        let egui = EguiGlow::new(event_loop, ctx.glow_gl_api(), None, None, false);
+        let servo = build_servo(waker.clone());
+        let state = Rc::new(RefCell::new(BrowserState::new(HOME_URL)));
+        let delegate = Rc::new(GhostDelegate {
+            window: window.clone(),
+            ctx: ctx.clone(),
+            state: state.clone(),
+        });
+        let running = Running {
+            delegate,
+            state,
+            servo,
+            egui,
+            ctx,
+            window,
+            waker: waker.clone(),
+            mods: ModifiersState::empty(),
+            mouse: DevicePoint::zero(),
+            cursor_y: 0.0,
+        };
+        running.spawn_tab(parse_input(HOME_URL), None);
+        *self = Self::Running(Box::new(running));
+    }
+
+    fn user_event(&mut self, _: &ActiveEventLoop, event: AppEvent) {
+        let Self::Running(r) = self else { return };
+        match event {
+            AppEvent::Wake => r.servo.spin_event_loop(),
+            AppEvent::OpenSource { title, data_url } => r.spawn_tab(data_url, Some(title)),
+        }
+    }
+
+    #[expect(clippy::cast_possible_truncation, clippy::too_many_lines)]
+    fn window_event(&mut self, event_loop: &ActiveEventLoop, _: WindowId, event: WindowEvent) {
+        let Self::Running(r) = self else { return };
+        r.servo.spin_event_loop();
+
+        match event {
+            WindowEvent::CloseRequested => {
+                r.state.borrow_mut().context_menu = None;
+                r.state.borrow_mut().tabs.clear();
+                let _ = r.ctx.make_current();
+                r.egui.destroy();
+                *self = Self::Closed;
+                event_loop.exit();
+                return;
+            }
+            WindowEvent::ModifiersChanged(m) => {
+                r.mods = m.state();
+                let _ = r.egui.on_window_event(&r.window, &event);
+                return;
+            }
+            WindowEvent::RedrawRequested => {
+                if r.state.borrow().tabs.is_empty() {
+                    r.spawn_tab(parse_input(HOME_URL), None);
+                }
+                let scale = r.window.scale_factor() as f32;
+                let mut actions = Vec::new();
+                r.egui.run(&r.window, |ui| {
+                    actions = chrome::draw(ui, &mut r.state.borrow_mut(), &r.ctx, scale);
+                });
+                r.apply_actions(actions);
+                let _ = r.ctx.make_current();
+                r.ctx.parent_context().prepare_for_rendering();
+                r.egui.paint(&r.window);
+                r.ctx.parent_context().present();
+                if r.egui.egui_ctx.has_requested_repaint() {
+                    r.window.request_redraw();
+                }
+                return;
+            }
+            WindowEvent::KeyboardInput { ref event, .. } if r.handle_shortcut(event) => return,
+            WindowEvent::CursorMoved { position, .. } => r.cursor_y = position.y,
+            _ => {}
+        }
+
+        let top_px = f64::from(TOOLBAR_HEIGHT) * r.window.scale_factor();
+        let menu_open = r.state.borrow().context_menu.is_some();
+        let is_pointer = matches!(
+            event,
+            WindowEvent::CursorMoved { .. }
+                | WindowEvent::MouseInput { .. }
+                | WindowEvent::MouseWheel { .. }
+        );
+        let is_key = matches!(event, WindowEvent::KeyboardInput { .. });
+
+        let send_to_egui = if is_pointer {
+            r.cursor_y < top_px || menu_open
+        } else if is_key {
+            r.egui.egui_ctx.egui_wants_keyboard_input()
+        } else {
+            true
+        };
+
+        if send_to_egui {
+            let resp = r.egui.on_window_event(&r.window, &event);
+            if resp.repaint || menu_open {
+                r.window.request_redraw();
+            }
+            if is_pointer || is_key {
+                return;
+            }
+        }
+
+        let Some(tab) = r.state.borrow().active_tab().map(|t| t.webview.clone()) else {
+            return;
+        };
+        match event {
+            WindowEvent::CursorMoved { position, .. } => {
+                r.mouse = DevicePoint::new(position.x as f32, (position.y - top_px) as f32);
+                if r.mouse.y >= 0.0 {
+                    tab.notify_input_event(InputEvent::MouseMove(MouseMoveEvent::new(
+                        r.mouse.into(),
+                    )));
+                }
+            }
+            WindowEvent::MouseInput { state, button, .. } if r.mouse.y >= 0.0 => {
+                if state == ElementState::Pressed {
+                    r.egui.egui_ctx.memory_mut(|m| {
+                        if let Some(id) = m.focused() {
+                            m.surrender_focus(id);
+                        }
+                    });
+                    tab.set_focused(true);
+                }
+                let btn = match button {
+                    MouseButton::Left => ServoMouseButton::Primary,
+                    MouseButton::Right => ServoMouseButton::Secondary,
+                    MouseButton::Middle => ServoMouseButton::Auxiliary,
+                    MouseButton::Back => ServoMouseButton::Back,
+                    MouseButton::Forward => ServoMouseButton::Forward,
+                    MouseButton::Other(v) => ServoMouseButton::Other(v),
+                };
+                let act = if state == ElementState::Pressed {
+                    MouseButtonAction::Down
+                } else {
+                    MouseButtonAction::Up
+                };
+                tab.notify_input_event(InputEvent::MouseButton(MouseButtonEvent::new(
+                    act,
+                    btn,
+                    r.mouse.into(),
+                )));
+            }
+            WindowEvent::MouseWheel { delta, .. } => {
+                let (x, y, mode) = match delta {
+                    MouseScrollDelta::LineDelta(dx, dy) => (
+                        f64::from(dx) * 76.0,
+                        f64::from(dy) * 76.0,
+                        WheelMode::DeltaLine,
+                    ),
+                    MouseScrollDelta::PixelDelta(p) => (p.x, p.y, WheelMode::DeltaPixel),
+                };
+                tab.notify_input_event(InputEvent::Wheel(WheelEvent::new(
+                    WheelDelta { x, y, z: 0.0, mode },
+                    r.mouse.into(),
+                    Modifiers::default(),
+                )));
+                r.probe_scroll();
+            }
+            WindowEvent::KeyboardInput { event, .. } => {
+                let is_scroll_key = event.state == ElementState::Pressed
+                    && matches!(
+                        event.logical_key,
+                        WinitKey::Named(
+                            WinitNamedKey::PageUp
+                                | WinitNamedKey::PageDown
+                                | WinitNamedKey::ArrowUp
+                                | WinitNamedKey::ArrowDown
+                                | WinitNamedKey::Home
+                                | WinitNamedKey::End
+                                | WinitNamedKey::Space
+                        )
+                    );
+                tab.notify_input_event(InputEvent::Keyboard(to_servo_key(&event, r.mods)));
+                if is_scroll_key {
+                    r.probe_scroll();
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn main() {
+    harden_process();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    let event_loop = EventLoop::with_user_event().build().expect("event loop");
+    let mut app = App::Initial(Waker(event_loop.create_proxy()));
+    let _ = event_loop.run_app(&mut app);
+}

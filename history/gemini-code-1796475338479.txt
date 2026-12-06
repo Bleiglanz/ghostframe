@@ -1,0 +1,22 @@
+[package]
+name = "ghostframe"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+# Core embeddable Servo engine
+servo = { git = "https://github.com/servo/servo", package = "servo" }
+url = "2.5"
+winit = "0.30"
+surfman = "0.9"
+euclid = "0.22"
+dpi = "0.1"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+strip = true

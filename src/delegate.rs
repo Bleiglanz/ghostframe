@@ -1,0 +1,212 @@
+use std::cell::RefCell;
+use std::rc::Rc;
+use std::time::Instant;
+
+use servo::{
+    ContextMenu, CreateNewWebViewRequest, EmbedderControl, LoadStatus, OffscreenRenderingContext,
+    PermissionRequest, ServoDelegate, WebResourceLoad, WebView, WebViewDelegate,
+};
+use url::Url;
+use winit::window::Window;
+
+use crate::adblock;
+use crate::chrome::TOOLBAR_HEIGHT;
+
+pub struct GhostServoDelegate;
+
+impl ServoDelegate for GhostServoDelegate {
+    fn load_web_resource(&self, load: WebResourceLoad) {
+        adblock::maybe_block(load);
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct ScrollInfo {
+    pub y: f32,
+    pub scroll_h: f32,
+    pub view_h: f32,
+    pub updated_at: Instant,
+}
+
+pub struct ContextMenuState {
+    pub pos: egui::Pos2,
+    pub link_url: Option<Url>,
+    pub page_url: Url,
+    _control: ContextMenu,
+}
+
+pub struct Tab {
+    pub webview: WebView,
+    pub title: String,
+    pub url: Url,
+    pub can_back: bool,
+    pub can_forward: bool,
+    pub loading: bool,
+    pub scroll: Option<ScrollInfo>,
+}
+
+pub struct BrowserState {
+    pub tabs: Vec<Tab>,
+    pub active: usize,
+    pub url_input: String,
+    pub focus_url: bool,
+    pub select_url: bool,
+    pub context_menu: Option<ContextMenuState>,
+}
+
+impl BrowserState {
+    pub fn new(home_url: &str) -> Self {
+        Self {
+            tabs: Vec::new(),
+            active: 0,
+            url_input: home_url.to_owned(),
+            focus_url: false,
+            select_url: false,
+            context_menu: None,
+        }
+    }
+
+    pub fn active_tab(&self) -> Option<&Tab> {
+        self.tabs.get(self.active)
+    }
+
+    pub fn push_tab(&mut self, webview: WebView, url: Url, title: Option<String>) {
+        let title = title.unwrap_or_else(|| url.host_str().unwrap_or("New Tab").to_owned());
+        self.url_input = url.to_string();
+        self.tabs.push(Tab {
+            webview,
+            title,
+            url,
+            can_back: false,
+            can_forward: false,
+            loading: true,
+            scroll: None,
+        });
+        self.active = self.tabs.len() - 1;
+    }
+
+    pub fn switch_tab(&mut self, idx: usize) {
+        if idx < self.tabs.len() {
+            self.active = idx;
+            self.url_input = self.tabs[idx].url.to_string();
+            self.context_menu = None;
+        }
+    }
+
+    pub fn close_tab(&mut self, idx: usize) -> bool {
+        if idx < self.tabs.len() {
+            self.tabs.remove(idx);
+            self.context_menu = None;
+            if self.tabs.is_empty() {
+                self.active = 0;
+                return true;
+            }
+            if self.active >= self.tabs.len() {
+                self.active = self.tabs.len() - 1;
+            }
+            self.url_input = self.tabs[self.active].url.to_string();
+        }
+        false
+    }
+}
+
+pub struct GhostDelegate {
+    pub window: Rc<Window>,
+    pub ctx: Rc<OffscreenRenderingContext>,
+    pub state: Rc<RefCell<BrowserState>>,
+}
+
+impl WebViewDelegate for GhostDelegate {
+    fn notify_new_frame_ready(&self, _: WebView) {
+        self.window.request_redraw();
+    }
+
+    fn notify_url_changed(&self, webview: WebView, url: Url) {
+        let mut s = self.state.borrow_mut();
+        if let Some(i) = s.tabs.iter().position(|t| t.webview == webview) {
+            s.tabs[i].url = url.clone();
+            if i == s.active {
+                s.url_input = url.to_string();
+            }
+        }
+        self.window.request_redraw();
+    }
+
+    fn notify_page_title_changed(&self, webview: WebView, title: Option<String>) {
+        let mut s = self.state.borrow_mut();
+        if let Some(tab) = s.tabs.iter_mut().find(|t| t.webview == webview)
+            && !tab.title.starts_with("source:")
+        {
+            tab.title = title
+                .filter(|t| !t.trim().is_empty())
+                .unwrap_or_else(|| tab.url.host_str().unwrap_or("Tab").to_owned());
+        }
+        self.window.request_redraw();
+    }
+
+    fn notify_history_changed(&self, webview: WebView, entries: Vec<Url>, current: usize) {
+        let mut s = self.state.borrow_mut();
+        if let Some(tab) = s.tabs.iter_mut().find(|t| t.webview == webview) {
+            tab.can_back = current > 0;
+            tab.can_forward = current + 1 < entries.len();
+        }
+        self.window.request_redraw();
+    }
+
+    fn notify_load_status_changed(&self, webview: WebView, status: LoadStatus) {
+        let mut s = self.state.borrow_mut();
+        if let Some(tab) = s.tabs.iter_mut().find(|t| t.webview == webview) {
+            tab.loading = status != LoadStatus::Complete;
+        }
+        self.window.request_redraw();
+    }
+
+    fn request_create_new(&self, parent: WebView, request: CreateNewWebViewRequest) {
+        let wv = request
+            .builder(self.ctx.clone())
+            .delegate(parent.delegate())
+            .build();
+        let url = wv
+            .url()
+            .unwrap_or_else(|| Url::parse("about:blank").expect("valid URL"));
+        self.state.borrow_mut().push_tab(wv, url, None);
+        self.window.request_redraw();
+    }
+
+    fn notify_closed(&self, webview: WebView) {
+        let mut s = self.state.borrow_mut();
+        if let Some(i) = s.tabs.iter().position(|t| t.webview == webview) {
+            s.close_tab(i);
+        }
+        self.window.request_redraw();
+    }
+
+    fn request_permission(&self, _: WebView, request: PermissionRequest) {
+        request.deny();
+    }
+
+    #[expect(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
+    fn show_embedder_control(&self, webview: WebView, control: EmbedderControl) {
+        if let EmbedderControl::ContextMenu(menu) = control {
+            let scale = self.window.scale_factor() as f32;
+            let p = menu.position().min;
+            let pos = egui::pos2(p.x as f32 / scale, p.y as f32 / scale + TOOLBAR_HEIGHT);
+            let link_url = menu.element_info().link_url.clone();
+            let page_url = webview
+                .url()
+                .unwrap_or_else(|| Url::parse("about:blank").expect("valid URL"));
+            self.state.borrow_mut().context_menu = Some(ContextMenuState {
+                pos,
+                link_url,
+                page_url,
+                _control: menu,
+            });
+            self.window.request_redraw();
+        }
+        // Drop file pickers/dialogs immediately: zero disk access or download history.
+    }
+
+    fn load_web_resource(&self, _: WebView, load: WebResourceLoad) {
+        adblock::maybe_block(load);
+    }
+}
