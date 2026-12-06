@@ -132,6 +132,7 @@ fn parse_input(raw: &str) -> Url {
 fn build_servo(waker: Waker) -> (Servo, Rc<UserContentManager>, Persona) {
     let p = persona::pick_random();
     let prefs = Preferences {
+        dom_intersection_observer_enabled: true,
         dom_webgl2_enabled: true,
         network_use_webpki_roots: true,
         network_enforce_tls_enabled: true,
@@ -410,11 +411,15 @@ impl Running {
                         t.webview.evaluate_javascript(script, |_| {});
                     }
                 }
-                ChromeAction::SwitchTab(i) => self.state.borrow_mut().switch_tab(i),
+                ChromeAction::SwitchTab(i) => {
+                    self.state.borrow_mut().switch_tab(i);
+                    self.window.request_redraw();
+                }
                 ChromeAction::CloseTab(i) => {
                     if self.state.borrow_mut().close_tab(i) {
                         self.spawn_tab(parse_input(HOME_URL), None);
                     }
+                    self.window.request_redraw();
                 }
                 ChromeAction::Resize(size) => {
                     if let Some(t) = self.state.borrow().active_tab() {
@@ -503,6 +508,14 @@ impl Running {
                 }
             }
             WinitKey::Named(WinitNamedKey::F5) => self.apply_actions(vec![ChromeAction::Reload]),
+            WinitKey::Named(WinitNamedKey::F11) => {
+                let next = if self.window.fullscreen().is_some() {
+                    None
+                } else {
+                    Some(winit::window::Fullscreen::Borderless(None))
+                };
+                self.window.set_fullscreen(next);
+            }
             WinitKey::Named(WinitNamedKey::ArrowLeft) if self.mods.alt_key() => {
                 self.apply_actions(vec![ChromeAction::Back]);
             }
@@ -686,6 +699,17 @@ impl ApplicationHandler<AppEvent> for App {
                 return;
             }
             WindowEvent::KeyboardInput { ref event, .. } if r.handle_shortcut(event) => return,
+            WindowEvent::Resized(new_size) if new_size.width > 0 && new_size.height > 0 => {
+                r.ctx.parent_context().resize(new_size);
+                r.window.request_redraw();
+            }
+            WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
+                let scale = Scale::new(scale_factor as f32);
+                for tab in &r.state.borrow().tabs {
+                    tab.webview.set_hidpi_scale_factor(scale);
+                }
+                r.window.request_redraw();
+            }
             WindowEvent::CursorMoved { position, .. } => {
                 r.cursor_x = position.x;
                 r.cursor_y = position.y;

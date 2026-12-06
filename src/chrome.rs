@@ -128,7 +128,9 @@ pub fn draw(
             )));
         }
         tab.webview.paint();
-        if let Some(render_to_parent) = render_ctx.render_to_parent_callback() {
+        if tab.has_frame
+            && let Some(render_to_parent) = render_ctx.render_to_parent_callback()
+        {
             ui.ctx()
                 .layer_painter(LayerId::background())
                 .add(PaintCallback {

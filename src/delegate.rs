@@ -44,6 +44,7 @@ pub struct ContextMenuState {
     _control: ContextMenu,
 }
 
+#[expect(clippy::struct_excessive_bools)]
 pub struct Tab {
     pub webview: WebView,
     pub title: String,
@@ -51,6 +52,7 @@ pub struct Tab {
     pub can_back: bool,
     pub can_forward: bool,
     pub loading: bool,
+    pub has_frame: bool,
     pub scroll: Option<ScrollInfo>,
 }
 
@@ -85,9 +87,23 @@ impl BrowserState {
         self.tabs.get(self.active)
     }
 
+    fn sync_visibility(&self) {
+        for (i, tab) in self.tabs.iter().enumerate() {
+            if i == self.active {
+                tab.webview.show();
+                tab.webview.set_focused(true);
+            } else {
+                tab.webview.set_focused(false);
+                tab.webview.hide();
+            }
+        }
+    }
+
     pub fn push_tab(&mut self, webview: WebView, url: Url, title: Option<String>) {
         let title = title.unwrap_or_else(|| url.host_str().unwrap_or("New Tab").to_owned());
         self.url_input = url.to_string();
+        self.status_text = None;
+        self.context_menu = None;
         self.tabs.push(Tab {
             webview,
             title,
@@ -95,9 +111,11 @@ impl BrowserState {
             can_back: false,
             can_forward: false,
             loading: true,
+            has_frame: false,
             scroll: None,
         });
         self.active = self.tabs.len() - 1;
+        self.sync_visibility();
     }
 
     pub fn switch_tab(&mut self, idx: usize) {
@@ -106,6 +124,7 @@ impl BrowserState {
             self.url_input = self.tabs[idx].url.to_string();
             self.status_text = None;
             self.context_menu = None;
+            self.sync_visibility();
         }
     }
 
@@ -122,6 +141,7 @@ impl BrowserState {
                 self.active = self.tabs.len() - 1;
             }
             self.url_input = self.tabs[self.active].url.to_string();
+            self.sync_visibility();
         }
         false
     }
@@ -134,7 +154,11 @@ pub struct GhostDelegate {
 }
 
 impl WebViewDelegate for GhostDelegate {
-    fn notify_new_frame_ready(&self, _: WebView) {
+    fn notify_new_frame_ready(&self, webview: WebView) {
+        let mut s = self.state.borrow_mut();
+        if let Some(tab) = s.tabs.iter_mut().find(|t| t.webview == webview) {
+            tab.has_frame = true;
+        }
         self.window.request_redraw();
     }
 
@@ -214,6 +238,14 @@ impl WebViewDelegate for GhostDelegate {
         if let Some(bt) = backtrace {
             vlog!("[webview backtrace]\n{bt}");
         }
+    }
+
+    fn notify_fullscreen_state_changed(&self, _: WebView, is_fullscreen: bool) {
+        self.window.set_fullscreen(if is_fullscreen {
+            Some(winit::window::Fullscreen::Borderless(None))
+        } else {
+            None
+        });
     }
 
     fn request_permission(&self, _: WebView, request: PermissionRequest) {
