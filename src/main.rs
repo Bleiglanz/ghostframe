@@ -362,30 +362,24 @@ impl Running {
         });
     }
 
-    fn panic_nuke(&mut self) {
-        vlog!("[nuke] wiping all tabs, RAM buffers, clipboard, Servo storage, and rolling new persona");
-        {
-            let mut s = self.state.borrow_mut();
-            s.context_menu = None;
-            s.status_text = None;
-            if let Some(mut q) = s.find_query.take() {
-                zero_string(&mut q);
-            }
-            zero_string(&mut s.url_input);
-            s.tabs.clear();
+    fn wipe_buffers(&mut self) {
+        vlog!("[nuke] wiping all tabs, RAM buffers, clipboard, and tearing down Servo for clean re-exec");
+        let mut s = self.state.borrow_mut();
+        s.context_menu = None;
+        s.status_text = None;
+        if let Some(mut q) = s.find_query.take() {
+            zero_string(&mut q);
         }
+        zero_string(&mut s.url_input);
+        s.tabs.clear();
         if let Some(cb) = &mut self.clipboard {
             let _ = cb.clear();
         }
         adblock::reset_blocked_count();
-        let (servo, ucm, persona) = build_servo(self.waker.clone());
-        self.ucm = ucm;
-        self.servo = servo;
-        self.persona = persona;
-        self.spawn_tab(parse_input(HOME_URL), None);
     }
 
-    fn apply_actions(&mut self, actions: Vec<ChromeAction>) {
+    fn apply_actions(&mut self, actions: Vec<ChromeAction>) -> bool {
+        let mut nuke = false;
         for action in actions {
             match action {
                 ChromeAction::Navigate(raw) => {
@@ -429,7 +423,7 @@ impl Running {
                         t.webview.evaluate_javascript(script, |_| {});
                     }
                 }
-                ChromeAction::PanicNuke => self.panic_nuke(),
+                ChromeAction::PanicNuke => nuke = true,
                 ChromeAction::SwitchTab(i) => {
                     self.state.borrow_mut().switch_tab(i);
                     self.window.request_redraw();
@@ -447,6 +441,7 @@ impl Running {
                 }
             }
         }
+        nuke
     }
 
     fn handle_shortcut(&mut self, event: &KeyEvent) -> bool {
@@ -484,7 +479,7 @@ impl Running {
                 }
             }
             WinitKey::Character(c) if cmd && c.eq_ignore_ascii_case("r") => {
-                self.apply_actions(vec![ChromeAction::Reload]);
+                let _ = self.apply_actions(vec![ChromeAction::Reload]);
             }
             WinitKey::Character(c) if cmd && self.mods.shift_key() && c.eq_ignore_ascii_case("s") => {
                 self.take_screenshot_to_clipboard();
@@ -526,7 +521,9 @@ impl Running {
                     s.switch_tab(next);
                 }
             }
-            WinitKey::Named(WinitNamedKey::F5) => self.apply_actions(vec![ChromeAction::Reload]),
+            WinitKey::Named(WinitNamedKey::F5) => {
+                let _ = self.apply_actions(vec![ChromeAction::Reload]);
+            }
             WinitKey::Named(WinitNamedKey::F11) => {
                 let next = if self.window.fullscreen().is_some() {
                     None
@@ -536,15 +533,10 @@ impl Running {
                 self.window.set_fullscreen(next);
             }
             WinitKey::Named(WinitNamedKey::ArrowLeft) if self.mods.alt_key() => {
-                self.apply_actions(vec![ChromeAction::Back]);
+                let _ = self.apply_actions(vec![ChromeAction::Back]);
             }
             WinitKey::Named(WinitNamedKey::ArrowRight) if self.mods.alt_key() => {
-                self.apply_actions(vec![ChromeAction::Forward]);
-            }
-            WinitKey::Named(WinitNamedKey::Delete)
-                if self.mods.control_key() && self.mods.shift_key() =>
-            {
-                self.panic_nuke();
+                let _ = self.apply_actions(vec![ChromeAction::Forward]);
             }
             _ => return false,
         }
@@ -591,7 +583,19 @@ fn to_servo_key(event: &KeyEvent, mods: ModifiersState) -> KeyboardEvent {
 enum App {
     Initial(Waker, Vec<Url>),
     Running(Box<Running>),
-    Closed,
+    Closed { reexec: bool },
+}
+
+impl App {
+    fn shutdown(&mut self, event_loop: &ActiveEventLoop, reexec: bool) {
+        if let Self::Running(r) = self {
+            r.wipe_buffers();
+            let _ = r.ctx.make_current();
+            r.egui.destroy();
+        }
+        *self = Self::Closed { reexec };
+        event_loop.exit();
+    }
 }
 
 impl ApplicationHandler<AppEvent> for App {
@@ -685,12 +689,7 @@ impl ApplicationHandler<AppEvent> for App {
 
         match event {
             WindowEvent::CloseRequested => {
-                r.state.borrow_mut().context_menu = None;
-                r.state.borrow_mut().tabs.clear();
-                let _ = r.ctx.make_current();
-                r.egui.destroy();
-                *self = Self::Closed;
-                event_loop.exit();
+                self.shutdown(event_loop, false);
                 return;
             }
             WindowEvent::ModifiersChanged(m) => {
@@ -707,7 +706,10 @@ impl ApplicationHandler<AppEvent> for App {
                 r.egui.run(&r.window, |ui| {
                     actions = chrome::draw(ui, &mut r.state.borrow_mut(), &r.ctx, scale);
                 });
-                r.apply_actions(actions);
+                if r.apply_actions(actions) {
+                    self.shutdown(event_loop, true);
+                    return;
+                }
                 let _ = r.ctx.make_current();
                 r.ctx.parent_context().prepare_for_rendering();
                 r.egui.paint(&r.window);
@@ -715,6 +717,15 @@ impl ApplicationHandler<AppEvent> for App {
                 if r.egui.egui_ctx.has_requested_repaint() {
                     r.window.request_redraw();
                 }
+                return;
+            }
+            WindowEvent::KeyboardInput { ref event, .. }
+                if event.state == ElementState::Pressed
+                    && r.mods.control_key()
+                    && r.mods.shift_key()
+                    && matches!(event.logical_key, WinitKey::Named(WinitNamedKey::Delete)) =>
+            {
+                self.shutdown(event_loop, true);
                 return;
             }
             WindowEvent::KeyboardInput { ref event, .. } if r.handle_shortcut(event) => return,
@@ -868,5 +879,17 @@ fn main() {
     let mut app = App::Initial(Waker(event_loop.create_proxy()), initial_urls);
     if let Err(err) = event_loop.run_app(&mut app) {
         vlog!("[event_loop] exited with error: {err}");
+    }
+    if matches!(app, App::Closed { reexec: true }) {
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt as _;
+            let mut cmd = Command::new("/proc/self/exe");
+            if is_verbose() {
+                cmd.arg("--verbose");
+            }
+            let err = cmd.exec();
+            vlog!("[nuke] exec failed: {err}");
+        }
     }
 }
