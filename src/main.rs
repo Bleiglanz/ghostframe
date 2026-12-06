@@ -91,6 +91,17 @@ fn harden_process() {
     }
 }
 
+fn zero_string(s: &mut String) {
+    // SAFETY: Overwriting UTF-8 bytes with ASCII NUL (0x00) preserves valid UTF-8,
+    // and write_volatile prevents dead-store elimination before clearing.
+    unsafe {
+        for b in s.as_bytes_mut() {
+            std::ptr::write_volatile(b, 0);
+        }
+    }
+    s.clear();
+}
+
 fn percent_encode(bytes: &[u8], space_plus: bool) -> String {
     let mut out = String::with_capacity(bytes.len() * 2);
     for &b in bytes {
@@ -352,12 +363,19 @@ impl Running {
     }
 
     fn panic_nuke(&mut self) {
+        vlog!("[nuke] wiping all tabs, RAM buffers, clipboard, Servo storage, and rolling new persona");
         {
             let mut s = self.state.borrow_mut();
             s.context_menu = None;
             s.status_text = None;
-            s.find_query = None;
+            if let Some(mut q) = s.find_query.take() {
+                zero_string(&mut q);
+            }
+            zero_string(&mut s.url_input);
             s.tabs.clear();
+        }
+        if let Some(cb) = &mut self.clipboard {
+            let _ = cb.clear();
         }
         adblock::reset_blocked_count();
         let (servo, ucm, persona) = build_servo(self.waker.clone());
@@ -367,7 +385,7 @@ impl Running {
         self.spawn_tab(parse_input(HOME_URL), None);
     }
 
-    fn apply_actions(&self, actions: Vec<ChromeAction>) {
+    fn apply_actions(&mut self, actions: Vec<ChromeAction>) {
         for action in actions {
             match action {
                 ChromeAction::Navigate(raw) => {
@@ -411,6 +429,7 @@ impl Running {
                         t.webview.evaluate_javascript(script, |_| {});
                     }
                 }
+                ChromeAction::PanicNuke => self.panic_nuke(),
                 ChromeAction::SwitchTab(i) => {
                     self.state.borrow_mut().switch_tab(i);
                     self.window.request_redraw();

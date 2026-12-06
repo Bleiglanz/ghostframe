@@ -7,7 +7,7 @@ use egui::text::{CCursor, CCursorRange};
 use egui::text_edit::TextEditState;
 use egui::{
     Area, Button, CentralPanel, Color32, Frame, Key, LayerId, Order, PaintCallback, Panel,
-    ScrollArea, TextEdit,
+    RichText, ScrollArea, TextEdit,
 };
 use egui_glow::CallbackFn;
 use euclid::{Point2D, Rect, Size2D};
@@ -30,6 +30,7 @@ pub enum ChromeAction {
     ViewSource(Url),
     PlayMpv(Url),
     Find { query: String, backwards: bool },
+    PanicNuke,
     SwitchTab(usize),
     CloseTab(usize),
     Resize(PhysicalSize<u32>),
@@ -91,6 +92,18 @@ pub fn draw(
 
                 ui.small(format!("[{}]", adblock::blocked_count()))
                     .on_hover_text("Ad/tracker requests blocked this session");
+
+                if ui
+                    .add(Button::new(
+                        RichText::new("NUKE").color(Color32::from_rgb(255, 110, 110)),
+                    ))
+                    .on_hover_text(
+                        "Panic Nuke (Ctrl+Shift+Delete): wipe all tabs, RAM storage, clipboard & roll new persona",
+                    )
+                    .clicked()
+                {
+                    actions.push(ChromeAction::PanicNuke);
+                }
 
                 ScrollArea::horizontal().show(ui, |ui| {
                     ui.horizontal(|ui| {

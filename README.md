@@ -40,7 +40,7 @@ src/
 
 ## Controls & Shortcuts
 
-- **Top 40px bar:** `<` Back · `>` Forward · `R`/`X` Reload/Stop · `H` Home (`https://duckduckgo.com`) · URL / DuckDuckGo search input · `[N]` blocked-request counter · Tab strip (`x` close, `+` new tab)
+- **Top 40px bar:** `<` Back · `>` Forward · `R`/`X` Reload/Stop · `H` Home (`https://duckduckgo.com`) · URL / DuckDuckGo search input · `[N]` blocked-request counter · **`NUKE`** button · Tab strip (`x` close, `+` new tab)
 - **Anti-phishing hover pill:** Hovering any link displays its real destination URL in the bottom-left corner before you click
 - **Right-click menu:** Open link in new tab · Copy clean link · Show link source in new tab · Play link in mpv (RAM-only) · Copy clean page URL · Show page source in new tab · Play page in mpv (RAM-only)
 - **Optional media setup:** To use *Play in mpv (RAM-only)*, install `mpv` and `yt-dlp` on your system (e.g. `sudo apt install mpv yt-dlp`). GhostFrame itself stays a zero-extra-dependency binary.
