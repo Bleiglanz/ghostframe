@@ -10,6 +10,7 @@ use std::cell::RefCell;
 use std::fmt::Write as _;
 use std::process::{Command, Stdio};
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 use dpi::PhysicalSize;
@@ -42,6 +43,21 @@ use crate::persona::Persona;
 const HOME_URL: &str = "https://duckduckgo.com";
 const MAX_SOURCE_BYTES: usize = 2 * 1024 * 1024;
 
+static VERBOSE: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn is_verbose() -> bool {
+    VERBOSE.load(Ordering::Relaxed)
+}
+
+#[macro_export]
+macro_rules! vlog {
+    ($($arg:tt)*) => {
+        if $crate::is_verbose() {
+            eprintln!($($arg)*);
+        }
+    };
+}
+
 fn harden_process() {
     // SAFETY: Called once at process startup before spawning any threads.
     unsafe {
@@ -52,18 +68,24 @@ fn harden_process() {
     #[cfg(unix)]
     unsafe {
         let zero = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
-        libc::setrlimit(libc::RLIMIT_CORE, &raw const zero);
+        let rc_core = libc::setrlimit(libc::RLIMIT_CORE, &raw const zero);
         #[cfg(target_os = "linux")]
-        libc::prctl(libc::PR_SET_DUMPABLE, 0);
+        let rc_dump = libc::prctl(libc::PR_SET_DUMPABLE, 0);
         let mut lim = zero;
-        let flags = if libc::getrlimit(libc::RLIMIT_MEMLOCK, &raw mut lim) == 0
-            && lim.rlim_cur == libc::RLIM_INFINITY
-        {
+        let unlimited = libc::getrlimit(libc::RLIMIT_MEMLOCK, &raw mut lim) == 0
+            && lim.rlim_cur == libc::RLIM_INFINITY;
+        let flags = if unlimited {
             libc::MCL_CURRENT | libc::MCL_FUTURE
         } else {
             libc::MCL_CURRENT
         };
-        libc::mlockall(flags);
+        let rc_mlock = libc::mlockall(flags);
+        #[cfg(target_os = "linux")]
+        vlog!(
+            "[harden] RLIMIT_CORE={rc_core} PR_SET_DUMPABLE={rc_dump} mlockall(unlimited={unlimited})={rc_mlock}"
+        );
+        #[cfg(not(target_os = "linux"))]
+        vlog!("[harden] RLIMIT_CORE={rc_core} mlockall(unlimited={unlimited})={rc_mlock}");
     }
 }
 
@@ -120,9 +142,13 @@ fn build_servo(waker: Waker) -> (Servo, Rc<UserContentManager>, Persona) {
         .preferences(prefs)
         .event_loop_waker(Box::new(waker))
         .build();
+    if is_verbose() {
+        servo.setup_logging();
+    }
     servo.set_delegate(Rc::new(GhostServoDelegate));
     let ucm = Rc::new(UserContentManager::new(&servo));
     ucm.add_script(Rc::new(UserScript::new(p.spoof_script(), None)));
+    vlog!("[persona] UA={} | GPU={}", p.user_agent, p.webgl_renderer);
     (servo, ucm, p)
 }
 
@@ -209,10 +235,14 @@ impl Running {
         let proxy = self.waker.0.clone();
         let ua = self.persona.user_agent;
         let title = format!("source: {}", url.host_str().unwrap_or("page"));
+        vlog!("[source] fetching {url}");
         std::thread::spawn(move || {
             let body = match fetch_source_https(&url, ua) {
                 Ok(bytes) => bytes,
-                Err(msg) => msg.into_bytes(),
+                Err(msg) => {
+                    vlog!("[source] error: {msg}");
+                    msg.into_bytes()
+                }
             };
             let encoded = percent_encode(&body, false);
             if let Ok(data_url) = Url::parse(&format!("data:text/plain;charset=utf-8,{encoded}")) {
@@ -249,6 +279,8 @@ impl Running {
             help("Blocked by built-in adblocker.");
             return;
         }
+        vlog!("[mpv] spawning for {url}");
+        let mpv_stderr = if is_verbose() { Stdio::inherit() } else { Stdio::null() };
         let res = Command::new("mpv")
             .args([
                 "--no-config",
@@ -262,9 +294,10 @@ impl Running {
             ])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stderr(mpv_stderr)
             .spawn();
         if let Err(err) = res {
+            vlog!("[mpv] spawn failed: {err}");
             help(&err.to_string());
         }
     }
@@ -659,9 +692,16 @@ impl ApplicationHandler<AppEvent> for App {
 }
 
 fn main() {
+    if std::env::args().skip(1).any(|a| a == "--verbose" || a == "-v") {
+        VERBOSE.store(true, Ordering::Relaxed);
+    }
     harden_process();
-    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    if let Err(err) = rustls::crypto::aws_lc_rs::default_provider().install_default() {
+        vlog!("[tls] crypto provider install note: {err:?}");
+    }
     let event_loop = EventLoop::with_user_event().build().expect("event loop");
     let mut app = App::Initial(Waker(event_loop.create_proxy()));
-    let _ = event_loop.run_app(&mut app);
+    if let Err(err) = event_loop.run_app(&mut app) {
+        vlog!("[event_loop] exited with error: {err}");
+    }
 }

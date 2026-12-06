@@ -3,20 +3,29 @@ use std::rc::Rc;
 use std::time::Instant;
 
 use servo::{
-    ContextMenu, CreateNewWebViewRequest, EmbedderControl, LoadStatus, OffscreenRenderingContext,
-    PermissionRequest, ServoDelegate, WebResourceLoad, WebView, WebViewDelegate,
+    ConsoleLogLevel, ContextMenu, CreateNewWebViewRequest, EmbedderControl, LoadStatus,
+    OffscreenRenderingContext, PermissionRequest, ServoDelegate, ServoError, WebResourceLoad,
+    WebView, WebViewDelegate,
 };
 use url::Url;
 use winit::window::Window;
 
-use crate::adblock;
 use crate::chrome::TOOLBAR_HEIGHT;
+use crate::{adblock, vlog};
 
 pub struct GhostServoDelegate;
 
 impl ServoDelegate for GhostServoDelegate {
+    fn notify_error(&self, error: ServoError) {
+        vlog!("[servo error] {error:?}");
+    }
+
     fn load_web_resource(&self, load: WebResourceLoad) {
         adblock::maybe_block(load);
+    }
+
+    fn show_console_message(&self, level: ConsoleLogLevel, message: String) {
+        vlog!("[servo console/{level:?}] {message}");
     }
 }
 
@@ -184,8 +193,20 @@ impl WebViewDelegate for GhostDelegate {
         self.window.request_redraw();
     }
 
+    fn notify_crashed(&self, webview: WebView, reason: String, backtrace: Option<String>) {
+        vlog!("[webview crash] url={:?} reason={reason}", webview.url());
+        if let Some(bt) = backtrace {
+            vlog!("[webview backtrace]\n{bt}");
+        }
+    }
+
     fn request_permission(&self, _: WebView, request: PermissionRequest) {
+        vlog!("[permission] denied {:?}", request.feature());
         request.deny();
+    }
+
+    fn show_console_message(&self, _: WebView, level: ConsoleLogLevel, message: String) {
+        vlog!("[console/{level:?}] {message}");
     }
 
     #[expect(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
@@ -205,6 +226,8 @@ impl WebViewDelegate for GhostDelegate {
                 _control: menu,
             });
             self.window.request_redraw();
+        } else {
+            vlog!("[control] dropped non-menu embedder control");
         }
         // Drop file pickers/dialogs immediately: zero disk access or download history.
     }

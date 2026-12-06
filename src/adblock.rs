@@ -26,6 +26,7 @@ pub fn is_blocked(host: &str) -> bool {
 pub fn maybe_block(load: WebResourceLoad) {
     if load.request().url.host_str().is_some_and(is_blocked) {
         let url = load.request().url.as_url().clone();
+        crate::vlog!("[adblock] blocked {url}");
         load.intercept(WebResourceResponse::new(url)).cancel();
     }
 }

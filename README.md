@@ -70,8 +70,9 @@ cargo clippy --release --no-deps -- -D warnings
 # Build stripped single binary (~98 MiB, ThinLTO, opt-level = "z")
 cargo build --release -j 4
 
-# Run
+# Run (silent by default; pass --verbose or -v to emit Servo/console/adblock/mpv diagnostics to stderr)
 ./target/release/ghostframe
+./target/release/ghostframe --verbose
 ```
 
 ### Zero-Disk `strace` Audit
