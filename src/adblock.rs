@@ -26,9 +26,6 @@ pub fn is_blocked(host: &str) -> bool {
 pub fn maybe_block(load: WebResourceLoad) {
     if load.request().url.host_str().is_some_and(is_blocked) {
         let url = load.request().url.as_url().clone();
-        let mut resp = WebResourceResponse::new(url);
-        resp.status_code = hyper::StatusCode::FORBIDDEN;
-        resp.status_message = b"Blocked".to_vec();
-        load.intercept(resp).finish();
+        load.intercept(WebResourceResponse::new(url)).cancel();
     }
 }

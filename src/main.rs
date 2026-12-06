@@ -107,6 +107,7 @@ fn parse_input(raw: &str) -> Url {
 fn build_servo(waker: Waker) -> (Servo, Rc<UserContentManager>, Persona) {
     let p = persona::pick_random();
     let prefs = Preferences {
+        dom_webgl2_enabled: true,
         network_use_webpki_roots: true,
         network_enforce_tls_enabled: true,
         network_enforce_tls_localhost: true,
