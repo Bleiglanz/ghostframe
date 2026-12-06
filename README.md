@@ -1,6 +1,6 @@
 # GhostFrame
 
-**A single-binary, zero-disk, paranoid-grade ephemeral web browser written in ~1,166 lines of auditable Rust.**
+**A single-binary, zero-disk, paranoid-grade ephemeral web browser written in ~1,235 lines of auditable Rust.**
 
 Backed by the [Servo](https://servo.org) engine (`v0.9.0`), `winit`, and an `egui` + `egui_glow` 40px top bar — built so a human can read the entire browser source in ten minutes and verify every claim with `strace`.
 
@@ -16,9 +16,10 @@ Backed by the [Servo](https://servo.org) engine (`v0.9.0`), `winit`, and an `egu
 | **Invisible Pi-Hole Adblocker** | **80,608** deduplicated StevenBlack ad/tracker/malware domains compiled directly into the binary via `include_str!("blocklist.txt")`. Intercepted in both `WebViewDelegate` and `ServoDelegate` (even after Panic Nuke) and cancelled (`LoadCancelled`) before a single packet leaves the machine. Zero UI, zero config, zero runtime fetches. |
 | **WebGL 2 + Random Browser Persona** | Full hardware-accelerated WebGL & WebGL 2 (`servo-webgl` + `mozangle`, `dom_webgl2_enabled = true`) paired with per-session random mainstream desktop persona spoofing (Chrome/Win10, Chrome/macOS, Chrome/Linux, Firefox/Win10, Firefox/Linux, Edge/Win10): coherent HTTP `User-Agent`, `navigator.platform`/`vendor`/`hardwareConcurrency`, and masked WebGL `UNMASKED_VENDOR`/`UNMASKED_RENDERER` strings via `UserContentManager` — re-randomized on every launch and Panic Nuke. *(Note: defeats passive UA/navigator/GPU fingerprinting; active JS-engine or TLS JA3/JA4 fingerprinters can still distinguish Servo/`rustls`.)* |
 | **Safe Raw Source Viewer** | Right-click any link or page → **Show source in new tab**. Fetches raw bytes over HTTPS-only using baked-in `webpki-roots` and the session's persona `User-Agent` (2 MiB RAM cap, respects adblocker, **zero JS execution**, zero disk I/O) and opens it in a new tab as `data:text/plain`. |
+| **External RAM-Only Video (`mpv`)** | Zero GStreamer / codec libraries linked into the browser binary. Right-click any video link or page → **Play in mpv (RAM-only)** spawns `mpv --no-config --no-resume-playback --cache=yes --cache-on-disk=no --ytdl-raw-options=no-cache-dir= -- <https-url>` (respecting HTTPS-only, adblocker, and persona UA). If `mpv` isn't installed, GhostFrame opens an in-tab setup help page. |
 | **Panic Nuke (`Ctrl+Shift+Delete`)** | Instantly drops all `WebView`s, destroys and re-instantiates a brand-new `Servo` engine in RAM with a newly rolled browser persona, and opens a fresh DuckDuckGo tab. |
 | **Zero Bloat** | No settings menu, no profiles, no history, no bookmarks, no extensions, no telemetry, no devtools, no GStreamer, no multiprocess sprawl, no download folder writes. |
-| **Human-Auditable Codebase** | **1,166 lines of Rust** (Edition 2024) across 5 files, passing `#![deny(clippy::all)]` and `#![warn(clippy::pedantic)]` with zero warnings. |
+| **Human-Auditable Codebase** | **1,235 lines of Rust** (Edition 2024) across 5 files, passing `#![deny(clippy::all)]` and `#![warn(clippy::pedantic)]` with zero warnings. |
 
 ---
 
@@ -26,11 +27,11 @@ Backed by the [Servo](https://servo.org) engine (`v0.9.0`), `winit`, and an `egu
 
 ```text
 src/
-├── main.rs        (616 lines)  Hardening, HTTPS-only Servo builder, event loop, shortcuts, raw source fetch
+├── main.rs        (667 lines)  Hardening, HTTPS-only Servo builder, event loop, shortcuts, raw source & mpv launch
+├── chrome.rs      (223 lines)  40px egui top bar, floating context menu, auto-hiding overlay scrollbar
 ├── delegate.rs    (215 lines)  Tab/BrowserState, WebViewDelegate & ServoDelegate, right-click context menu
-├── chrome.rs      (202 lines)  40px egui top bar, floating context menu, auto-hiding overlay scrollbar
 ├── persona.rs      (99 lines)  Per-session random mainstream browser persona + WebGL/navigator spoof script
-├── adblock.rs      (34 lines)  O(1) suffix-matching Pi-hole domain blocker
+├── adblock.rs      (31 lines)  O(1) suffix-matching Pi-hole domain blocker
 └── blocklist.txt (80,608 domains)  Deduplicated StevenBlack hosts baked into the binary
 ```
 
@@ -39,7 +40,8 @@ src/
 ## Controls & Shortcuts
 
 - **Top 40px bar:** `<` Back · `>` Forward · `R`/`X` Reload/Stop · `H` Home (`https://duckduckgo.com`) · URL / DuckDuckGo search input · Tab strip (`x` close, `+` new tab)
-- **Right-click menu:** Open link in new tab · Show link source in new tab · Show page source in new tab
+- **Right-click menu:** Open link in new tab · Show link source in new tab · Play link in mpv (RAM-only) · Show page source in new tab · Play page in mpv (RAM-only)
+- **Optional media setup:** To use *Play in mpv (RAM-only)*, install `mpv` and `yt-dlp` on your system (e.g. `sudo apt install mpv yt-dlp`). GhostFrame itself stays a zero-extra-dependency binary.
 - **Dynamic scrollbar:** Thin 6px auto-hiding `egui` overlay thumb on the right edge (fades out after 1.2s)
 
 | Shortcut | Action |
@@ -81,6 +83,19 @@ strace -f -e trace=openat,creat,mkdir,mkdirat,rename,renameat,renameat2,unlink,u
 ```
 
 All temporary Servo runtime state stays strictly inside RAM-only `/dev/shm/.tmp*` and is removed automatically on clean window close (leaving zero forensic artifacts on disk).
+
+### Binary Footprint & System Libraries (`ldd`)
+
+GhostFrame ships as a **single stripped x86_64 ELF executable (~98 MiB)** with **zero** sidecar `.so` files, `resources/` folders, or config files: Servo, SpiderMonkey, WebRender, Stylo, ANGLE, AWS-LC, HarfRust, egui fonts, Servo default resources, 112 Mozilla root CAs, and 80,608 adblock domains are all statically compiled into the binary.
+
+Only **12 standard Linux base libraries** are dynamically linked (verified via `ldd target/release/ghostframe`), plus runtime `dlopen` for the host's Wayland/X11 and OpenGL/EGL GPU drivers:
+
+```text
+libstdc++.so.6       libz.so.1            libfontconfig.so.1
+libgcc_s.so.1        libm.so.6            libc.so.6
+libfreetype.so.6     libexpat.so.1        libbz2.so.1.0
+libpng16.so.16       libbrotlidec.so.1    libbrotlicommon.so.1
+```
 
 ---
 

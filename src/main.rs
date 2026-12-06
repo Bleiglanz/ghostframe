@@ -8,6 +8,7 @@ mod persona;
 
 use std::cell::RefCell;
 use std::fmt::Write as _;
+use std::process::{Command, Stdio};
 use std::rc::Rc;
 use std::time::Instant;
 
@@ -220,6 +221,54 @@ impl Running {
         });
     }
 
+    fn launch_mpv(&self, url: &Url) {
+        let help = |reason: &str| {
+            let text = format!(
+                "GhostFrame — External Media Playback (mpv)\n\
+                 ==========================================\n\n\
+                 Could not launch mpv: {reason}\n\n\
+                 To keep GhostFrame a zero-dependency single binary with minimal attack surface,\n\
+                 audio and video playback are delegated to an external mpv process running in\n\
+                 RAM-only mode (no config, no resume history, no disk cache).\n\n\
+                 Install mpv (and yt-dlp for YouTube/streams):\n\
+                 - Debian / Ubuntu:  sudo apt install mpv yt-dlp\n\
+                 - Fedora:           sudo dnf install mpv yt-dlp\n\
+                 - Arch Linux:       sudo pacman -S mpv yt-dlp\n\n\
+                 Then right-click any video page or link and choose \"Play in mpv (RAM-only)\".\n"
+            );
+            let encoded = percent_encode(text.as_bytes(), false);
+            if let Ok(data_url) = Url::parse(&format!("data:text/plain;charset=utf-8,{encoded}")) {
+                self.spawn_tab(data_url, Some("mpv help".into()));
+            }
+        };
+        if url.scheme() != "https" {
+            help("HTTPS-only mode refuses non-HTTPS media URLs.");
+            return;
+        }
+        if url.host_str().is_some_and(adblock::is_blocked) {
+            help("Blocked by built-in adblocker.");
+            return;
+        }
+        let res = Command::new("mpv")
+            .args([
+                "--no-config",
+                "--no-resume-playback",
+                "--cache=yes",
+                "--cache-on-disk=no",
+                "--ytdl-raw-options=no-cache-dir=",
+                &format!("--user-agent={}", self.persona.user_agent),
+                "--",
+                url.as_str(),
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn();
+        if let Err(err) = res {
+            help(&err.to_string());
+        }
+    }
+
     #[expect(clippy::cast_possible_truncation)]
     fn probe_scroll(&self) {
         let Some(wv) = self.state.borrow().active_tab().map(|t| t.webview.clone()) else {
@@ -295,6 +344,7 @@ impl Running {
                 ChromeAction::NewTab => self.spawn_tab(parse_input(HOME_URL), None),
                 ChromeAction::OpenNewTab(url) => self.spawn_tab(url, None),
                 ChromeAction::ViewSource(url) => self.spawn_source_tab(url),
+                ChromeAction::PlayMpv(url) => self.launch_mpv(&url),
                 ChromeAction::SwitchTab(i) => self.state.borrow_mut().switch_tab(i),
                 ChromeAction::CloseTab(i) => {
                     if self.state.borrow_mut().close_tab(i) {

@@ -27,6 +27,7 @@ pub enum ChromeAction {
     NewTab,
     OpenNewTab(Url),
     ViewSource(Url),
+    PlayMpv(Url),
     SwitchTab(usize),
     CloseTab(usize),
     Resize(PhysicalSize<u32>),
@@ -183,9 +184,29 @@ pub fn draw(
                             actions.push(ChromeAction::ViewSource(u.clone()));
                             close_menu = true;
                         }
+                        if ui
+                            .button("Play link in mpv (RAM-only)")
+                            .on_hover_text(
+                                "External player (requires mpv + yt-dlp); plays with zero disk cache",
+                            )
+                            .clicked()
+                        {
+                            actions.push(ChromeAction::PlayMpv(u.clone()));
+                            close_menu = true;
+                        }
                     }
                     if ui.button("Show page source in new tab").clicked() {
                         actions.push(ChromeAction::ViewSource(page_url.clone()));
+                        close_menu = true;
+                    }
+                    if ui
+                        .button("Play page in mpv (RAM-only)")
+                        .on_hover_text(
+                            "External player (requires mpv + yt-dlp); plays with zero disk cache",
+                        )
+                        .clicked()
+                    {
+                        actions.push(ChromeAction::PlayMpv(page_url.clone()));
                         close_menu = true;
                     }
                 });
