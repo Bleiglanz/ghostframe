@@ -53,6 +53,7 @@ pub struct Tab {
     pub can_forward: bool,
     pub loading: bool,
     pub has_frame: bool,
+    pub needs_paint: bool,
     pub scroll: Option<ScrollInfo>,
 }
 
@@ -112,6 +113,7 @@ impl BrowserState {
             can_forward: false,
             loading: true,
             has_frame: false,
+            needs_paint: true,
             scroll: None,
         });
         self.active = self.tabs.len() - 1;
@@ -121,6 +123,7 @@ impl BrowserState {
     pub fn switch_tab(&mut self, idx: usize) {
         if idx < self.tabs.len() {
             self.active = idx;
+            self.tabs[idx].needs_paint = true;
             self.url_input = self.tabs[idx].url.to_string();
             self.status_text = None;
             self.context_menu = None;
@@ -140,6 +143,7 @@ impl BrowserState {
             if self.active >= self.tabs.len() {
                 self.active = self.tabs.len() - 1;
             }
+            self.tabs[self.active].needs_paint = true;
             self.url_input = self.tabs[self.active].url.to_string();
             self.sync_visibility();
         }
@@ -158,6 +162,7 @@ impl WebViewDelegate for GhostDelegate {
         let mut s = self.state.borrow_mut();
         if let Some(tab) = s.tabs.iter_mut().find(|t| t.webview == webview) {
             tab.has_frame = true;
+            tab.needs_paint = true;
         }
         self.window.request_redraw();
     }

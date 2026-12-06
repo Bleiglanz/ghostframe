@@ -12,7 +12,7 @@ use std::fmt::Write as _;
 use std::process::{Command, Stdio};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use arboard::{Clipboard, ImageData};
 use dpi::PhysicalSize;
@@ -64,7 +64,7 @@ fn harden_process() {
     // SAFETY: Called once at process startup before spawning any threads.
     unsafe {
         std::env::set_var("TMPDIR", "/dev/shm");
-        std::env::set_var("MESA_SHADER_CACHE_DISABLE", "true");
+        std::env::set_var("MESA_SHADER_CACHE_DIR", "/dev/shm/ghostframe-mesa");
         std::env::set_var("__GL_SHADER_DISK_CACHE", "0");
     }
     #[cfg(unix)]
@@ -229,6 +229,7 @@ struct Running {
     waker: Waker,
     persona: Persona,
     clipboard: Option<Clipboard>,
+    last_scroll_probe: Option<Instant>,
     mods: ModifiersState,
     mouse: DevicePoint,
     cursor_x: f64,
@@ -320,7 +321,15 @@ impl Running {
     }
 
     #[expect(clippy::cast_possible_truncation)]
-    fn probe_scroll(&self) {
+    fn probe_scroll(&mut self) {
+        let now = Instant::now();
+        if self
+            .last_scroll_probe
+            .is_some_and(|t| now.duration_since(t) < Duration::from_millis(100))
+        {
+            return;
+        }
+        self.last_scroll_probe = Some(now);
         let Some(wv) = self.state.borrow().active_tab().map(|t| t.webview.clone()) else {
             return;
         };
@@ -435,8 +444,11 @@ impl Running {
                     self.window.request_redraw();
                 }
                 ChromeAction::Resize(size) => {
-                    if let Some(t) = self.state.borrow().active_tab() {
+                    let mut s = self.state.borrow_mut();
+                    let idx = s.active;
+                    if let Some(t) = s.tabs.get_mut(idx) {
                         t.webview.resize(size);
+                        t.needs_paint = true;
                     }
                 }
             }
@@ -640,6 +652,7 @@ impl ApplicationHandler<AppEvent> for App {
             waker: waker.clone(),
             persona,
             clipboard: None,
+            last_scroll_probe: None,
             mods: ModifiersState::empty(),
             mouse: DevicePoint::zero(),
             cursor_x: 0.0,

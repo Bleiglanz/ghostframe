@@ -133,14 +133,17 @@ pub fn draw(
         (webview_rect.width() * scale).max(1.0),
         (webview_rect.height() * scale).max(1.0),
     );
-    if let Some(tab) = state.active_tab() {
+    if let Some(tab) = state.tabs.get_mut(state.active) {
         if tab.webview.size() != size {
             actions.push(ChromeAction::Resize(PhysicalSize::new(
                 size.width as u32,
                 size.height as u32,
             )));
         }
-        tab.webview.paint();
+        if tab.needs_paint {
+            tab.webview.paint();
+            tab.needs_paint = false;
+        }
         if tab.has_frame
             && let Some(render_to_parent) = render_ctx.render_to_parent_callback()
         {

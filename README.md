@@ -10,7 +10,7 @@ Backed by the [Servo](https://servo.org) engine (`v0.9.0`), `winit`, and an `egu
 
 | Invariant | Implementation |
 |---|---|
-| **Zero Disk Writes** | Never passes a persistent path to Servo (`storage_directory: None`, `cache_directory: None`). Redirects `TMPDIR=/dev/shm` (`tmpfs` RAM) and disables GPU shader disk caches (`MESA_SHADER_CACHE_DISABLE=true`, `__GL_SHADER_DISK_CACHE=0`) before any thread spawns. Zero `File::create`, `OpenOptions`, or database code in `src/`. Verified with `strace`. |
+| **Zero Disk Writes** | Never passes a persistent path to Servo (`storage_directory: None`, `cache_directory: None`). Redirects `TMPDIR=/dev/shm` and `MESA_SHADER_CACHE_DIR=/dev/shm/ghostframe-mesa` (`tmpfs` RAM) and disables NVIDIA disk shader caching (`__GL_SHADER_DISK_CACHE=0`) before any thread spawns. Zero `File::create`, `OpenOptions`, or database code in `src/`. Verified with `strace`. |
 | **Process Memory Hardening** | Sets `RLIMIT_CORE = 0`, Linux `prctl(PR_SET_DUMPABLE, 0)` (blocks core dumps and `ptrace` inspection), and calls `mlockall` at startup (`MCL_CURRENT \| MCL_FUTURE` when `RLIMIT_MEMLOCK` is unlimited, safely falling back to `MCL_CURRENT` when finite so SpiderMonkey's `PROT_NONE` guard arenas don't `EAGAIN`). |
 | **Hardened TLS & HTTPS-Only** | Pure-Rust `rustls` + `aws-lc-rs` (TLS 1.2 & TLS 1.3 only, AEAD + forward secrecy). Trusts **only the 112 baked-in Mozilla NSS root CAs** (`network_use_webpki_roots = true`) — immune to host `/etc/ssl/certs` or `$SSL_CERT_FILE` MITM injection, with zero CA disk reads. Strict HTTPS-only (`network_enforce_tls_enabled = true`, including `localhost` and `.onion`). |
 | **Invisible Pi-Hole Adblocker & Tracker Stripper** | **80,608** deduplicated StevenBlack ad/tracker/malware domains compiled directly into the binary via `include_str!("blocklist.txt")`. Intercepted in both `WebViewDelegate` and `ServoDelegate` (even after Panic Nuke) and cancelled (`LoadCancelled`) before a single packet leaves the machine, with a subtle live `[N]` session block counter in the top bar. Automatically strips `utm_*`, `fbclid`, `gclid`, `mc_eid`, `igsh`, `si`, etc. from URLs on navigation, right-click open, copy, source view, and `mpv` launch. |
@@ -73,7 +73,7 @@ export BINDGEN_EXTRA_CLANG_ARGS="-isystem /usr/include/c++/13 -isystem /usr/incl
 # Lint (pedantic, zero warnings)
 cargo clippy --release --no-deps -- -D warnings
 
-# Build stripped single binary (~98 MiB, ThinLTO, opt-level = "z")
+# Build stripped single binary (opt-level = 3, ThinLTO, stripped)
 cargo build --release -j 4
 
 # Run (silent by default; pass URLs as args and/or --verbose / -v for stderr diagnostics)
