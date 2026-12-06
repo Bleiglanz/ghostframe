@@ -1,0 +1,82 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing release tag to build and upload assets for (e.g. v0.1.0)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build-linux-x86_64:
+    name: Build Linux x86_64
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+
+    steps:
+      - name: Free runner disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /opt/hostedtoolcache/CodeQL
+          df -h /
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+
+      - name: Install native build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang libclang-dev llvm-dev cmake ninja-build pkg-config \
+            libfontconfig1-dev libfreetype-dev libharfbuzz-dev \
+            libegl1-mesa-dev libgl1-mesa-dev libgles2-mesa-dev \
+            libwayland-dev libxkbcommon-dev libx11-dev libxcb1-dev \
+            libssl-dev libudev-dev
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache Cargo registry and Servo git checkout
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: cargo-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            cargo-${{ runner.os }}-
+
+      - name: Lint and build release binary
+        env:
+          BINDGEN_EXTRA_CLANG_ARGS: "-isystem /usr/include/c++/13 -isystem /usr/include/x86_64-linux-gnu/c++/13"
+        run: |
+          cargo clippy --release --no-deps -j 2 -- -D warnings
+          cargo build --release -j 2
+          cp target/release/ghostframe ghostframe-linux-x86_64
+          sha256sum ghostframe-linux-x86_64 > SHA256SUMS.txt
+          ls -lh ghostframe-linux-x86_64
+          ldd ghostframe-linux-x86_64
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" ghostframe-linux-x86_64 SHA256SUMS.txt --clobber
+          else
+            gh release create "$TAG" ghostframe-linux-x86_64 SHA256SUMS.txt \
+              --title "GhostFrame $TAG" \
+              --generate-notes
+          fi
