@@ -66,6 +66,10 @@ fn harden_process() {
         std::env::set_var("TMPDIR", "/dev/shm");
         std::env::set_var("MESA_SHADER_CACHE_DIR", "/dev/shm/ghostframe-mesa");
         std::env::set_var("__GL_SHADER_DISK_CACHE", "0");
+        std::env::set_var("LANG", "en_US.UTF-8");
+        std::env::set_var("LC_ALL", "en_US.UTF-8");
+        std::env::remove_var("LANGUAGE");
+        std::env::set_var("TZ", "UTC");
     }
     #[cfg(unix)]
     unsafe {
@@ -88,6 +92,64 @@ fn harden_process() {
         );
         #[cfg(not(target_os = "linux"))]
         vlog!("[harden] RLIMIT_CORE={rc_core} mlockall(unlimited={unlimited})={rc_mlock}");
+    }
+    #[cfg(target_os = "linux")]
+    restrict_fontconfig();
+}
+
+#[cfg(target_os = "linux")]
+fn restrict_fontconfig() {
+    #[repr(C)]
+    struct FcFontSet {
+        nfont: libc::c_int,
+        sfont: libc::c_int,
+        fonts: *mut *mut libc::c_void,
+    }
+    #[link(name = "fontconfig")]
+    unsafe extern "C" {
+        fn FcConfigCreate() -> *mut libc::c_void;
+        fn FcConfigParseAndLoadFromMemory(
+            config: *mut libc::c_void,
+            buffer: *const u8,
+            complain: libc::c_int,
+        ) -> libc::c_int;
+        fn FcConfigBuildFonts(config: *mut libc::c_void) -> libc::c_int;
+        fn FcConfigGetFonts(config: *mut libc::c_void, set: libc::c_int) -> *const FcFontSet;
+        fn FcConfigSetCurrent(config: *mut libc::c_void) -> libc::c_int;
+        fn FcConfigDestroy(config: *mut libc::c_void);
+    }
+    const FC_XML: &[u8] = concat!(
+        r#"<?xml version="1.0"?><!DOCTYPE fontconfig SYSTEM "urn:fontconfig:fonts.dtd"><fontconfig>"#,
+        "<dir>/usr/share/fonts</dir><cachedir>/dev/shm/ghostframe-fc-cache</cachedir>",
+        "<selectfont><acceptfont>",
+        r#"<pattern><patelt name="family"><string>DejaVu Sans</string></patelt></pattern>"#,
+        r#"<pattern><patelt name="family"><string>DejaVu Serif</string></patelt></pattern>"#,
+        r#"<pattern><patelt name="family"><string>DejaVu Sans Mono</string></patelt></pattern>"#,
+        "</acceptfont><rejectfont>",
+        r#"<pattern><patelt name="scalable"><bool>true</bool></patelt></pattern>"#,
+        r#"<pattern><patelt name="scalable"><bool>false</bool></patelt></pattern>"#,
+        "</rejectfont></selectfont>",
+        "<alias><family>sans-serif</family><prefer><family>DejaVu Sans</family></prefer></alias>",
+        "<alias><family>serif</family><prefer><family>DejaVu Serif</family></prefer></alias>",
+        "<alias><family>monospace</family><prefer><family>DejaVu Sans Mono</family></prefer></alias>",
+        "</fontconfig>\0"
+    )
+    .as_bytes();
+    unsafe {
+        let cfg = FcConfigCreate();
+        if cfg.is_null() {
+            return;
+        }
+        let loaded = FcConfigParseAndLoadFromMemory(cfg, FC_XML.as_ptr(), 0) != 0
+            && FcConfigBuildFonts(cfg) != 0;
+        let fs = if loaded { FcConfigGetFonts(cfg, 0) } else { std::ptr::null() };
+        let nfont = if fs.is_null() { 0 } else { (*fs).nfont };
+        if nfont > 0 && FcConfigSetCurrent(cfg) != 0 {
+            vlog!("[fonts] in-memory Fontconfig allowlist active ({nfont} DejaVu faces)");
+        } else {
+            vlog!("[fonts] DejaVu allowlist fallback (nfont={nfont}), using system Fontconfig");
+            FcConfigDestroy(cfg);
+        }
     }
 }
 
@@ -145,6 +207,7 @@ fn build_servo(waker: Waker) -> (Servo, Rc<UserContentManager>, Persona) {
     let prefs = Preferences {
         dom_intersection_observer_enabled: true,
         dom_webgl2_enabled: true,
+        intl_locale_override: "en-US".to_owned(),
         network_use_webpki_roots: true,
         network_enforce_tls_enabled: true,
         network_enforce_tls_localhost: true,
@@ -188,6 +251,7 @@ fn fetch_source_https(url: &Url, user_agent: &str) -> Result<Vec<u8>, String> {
         let req = hyper::Request::builder()
             .uri(url.as_str())
             .header("user-agent", user_agent)
+            .header("accept-language", "en-US")
             .body(Empty::new())
             .map_err(|e| format!("bad request: {e}"))?;
         let resp = client.request(req).await.map_err(|e| format!("fetch failed: {e}"))?;
