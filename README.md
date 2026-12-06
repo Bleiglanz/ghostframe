@@ -4,6 +4,17 @@
 
 Backed by the [Servo](https://servo.org) engine (`v0.9.0`), `winit`, and an `egui` + `egui_glow` 40px top bar — built so a human can read the entire browser source in ten minutes and verify every claim with `strace`.
 
+### Download Prebuilt Linux Binary (`v0.1.0`)
+
+- **Latest Linux x86_64 binary:** [ghostframe-linux-x86_64](https://github.com/Bleiglanz/ghostframe/releases/latest/download/ghostframe-linux-x86_64) ([v0.1.0 release](https://github.com/Bleiglanz/ghostframe/releases/tag/v0.1.0))
+- **SHA-256 checksum:** [SHA256SUMS.txt](https://github.com/Bleiglanz/ghostframe/releases/latest/download/SHA256SUMS.txt)
+
+```bash
+curl -LO https://github.com/Bleiglanz/ghostframe/releases/latest/download/ghostframe-linux-x86_64
+curl -LO https://github.com/Bleiglanz/ghostframe/releases/latest/download/SHA256SUMS.txt
+sha256sum -c SHA256SUMS.txt && chmod +x ghostframe-linux-x86_64 && ./ghostframe-linux-x86_64
+```
+
 ---
 
 ## Why It's a Flex
