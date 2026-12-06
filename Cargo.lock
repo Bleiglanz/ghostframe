@@ -2418,6 +2418,7 @@ dependencies = [
 name = "ghostframe"
 version = "0.1.0"
 dependencies = [
+ "arboard",
  "dpi",
  "egui",
  "egui_glow",

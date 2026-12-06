@@ -14,6 +14,7 @@ use euclid::{Point2D, Rect, Size2D};
 use servo::OffscreenRenderingContext;
 use url::Url;
 
+use crate::adblock;
 use crate::delegate::BrowserState;
 
 pub const TOOLBAR_HEIGHT: f32 = 40.0;
@@ -28,6 +29,7 @@ pub enum ChromeAction {
     OpenNewTab(Url),
     ViewSource(Url),
     PlayMpv(Url),
+    Find { query: String, backwards: bool },
     SwitchTab(usize),
     CloseTab(usize),
     Resize(PhysicalSize<u32>),
@@ -67,7 +69,7 @@ pub fn draw(
                 }
 
                 let url_resp =
-                    ui.add(TextEdit::singleline(&mut state.url_input).desired_width(360.0));
+                    ui.add(TextEdit::singleline(&mut state.url_input).desired_width(340.0));
                 if state.focus_url {
                     url_resp.request_focus();
                     if state.select_url {
@@ -86,6 +88,9 @@ pub fn draw(
                 if url_resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
                     actions.push(ChromeAction::Navigate(state.url_input.clone()));
                 }
+
+                ui.small(format!("[{}]", adblock::blocked_count()))
+                    .on_hover_text("Ad/tracker requests blocked this session");
 
                 ScrollArea::horizontal().show(ui, |ui| {
                     ui.horizontal(|ui| {
@@ -164,6 +169,66 @@ pub fn draw(
         }
     }
 
+    // In-page find bar (Ctrl+F, Esc to dismiss).
+    let mut close_find = false;
+    if let Some(query) = &mut state.find_query {
+        let pos = egui::pos2((webview_rect.right() - 280.0).max(8.0), webview_rect.top() + 8.0);
+        Area::new(ui.make_persistent_id("find_bar"))
+            .fixed_pos(pos)
+            .order(Order::Foreground)
+            .show(ui.ctx(), |ui| {
+                Frame::popup(ui.style()).show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        let resp = ui.add(TextEdit::singleline(query).desired_width(170.0));
+                        if state.focus_find {
+                            resp.request_focus();
+                            state.focus_find = false;
+                        }
+                        let shift = ui.input(|i| i.modifiers.shift);
+                        if resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+                            actions.push(ChromeAction::Find {
+                                query: query.clone(),
+                                backwards: shift,
+                            });
+                            resp.request_focus();
+                        }
+                        if ui.small_button("^").clicked() {
+                            actions.push(ChromeAction::Find {
+                                query: query.clone(),
+                                backwards: true,
+                            });
+                        }
+                        if ui.small_button("v").clicked() {
+                            actions.push(ChromeAction::Find {
+                                query: query.clone(),
+                                backwards: false,
+                            });
+                        }
+                        if ui.small_button("x").clicked() {
+                            close_find = true;
+                        }
+                    });
+                });
+            });
+    }
+    if close_find {
+        state.find_query = None;
+    }
+
+    // Bottom-left hover link URL preview pill (anti-phishing).
+    if let Some(status) = &state.status_text {
+        let preview: String = status.chars().take(96).collect();
+        Area::new(ui.make_persistent_id("status_pill"))
+            .fixed_pos(egui::pos2(webview_rect.left() + 6.0, webview_rect.bottom() - 24.0))
+            .order(Order::Foreground)
+            .interactable(false)
+            .show(ui.ctx(), |ui| {
+                Frame::popup(ui.style()).show(ui, |ui| {
+                    ui.small(preview);
+                });
+            });
+    }
+
     // Floating right-click context menu for links and page background.
     if let Some(menu) = &state.context_menu {
         let pos = menu.pos;
@@ -177,11 +242,15 @@ pub fn draw(
                 Frame::popup(ui.style()).show(ui, |ui| {
                     if let Some(u) = &link_url {
                         if ui.button("Open link in new tab").clicked() {
-                            actions.push(ChromeAction::OpenNewTab(u.clone()));
+                            actions.push(ChromeAction::OpenNewTab(adblock::strip_tracking(u.clone())));
+                            close_menu = true;
+                        }
+                        if ui.button("Copy clean link").clicked() {
+                            ui.ctx().copy_text(adblock::strip_tracking(u.clone()).to_string());
                             close_menu = true;
                         }
                         if ui.button("Show link source in new tab").clicked() {
-                            actions.push(ChromeAction::ViewSource(u.clone()));
+                            actions.push(ChromeAction::ViewSource(adblock::strip_tracking(u.clone())));
                             close_menu = true;
                         }
                         if ui
@@ -191,12 +260,17 @@ pub fn draw(
                             )
                             .clicked()
                         {
-                            actions.push(ChromeAction::PlayMpv(u.clone()));
+                            actions.push(ChromeAction::PlayMpv(adblock::strip_tracking(u.clone())));
                             close_menu = true;
                         }
                     }
+                    if ui.button("Copy clean page URL").clicked() {
+                        ui.ctx()
+                            .copy_text(adblock::strip_tracking(page_url.clone()).to_string());
+                        close_menu = true;
+                    }
                     if ui.button("Show page source in new tab").clicked() {
-                        actions.push(ChromeAction::ViewSource(page_url.clone()));
+                        actions.push(ChromeAction::ViewSource(adblock::strip_tracking(page_url.clone())));
                         close_menu = true;
                     }
                     if ui
@@ -206,7 +280,7 @@ pub fn draw(
                         )
                         .clicked()
                     {
-                        actions.push(ChromeAction::PlayMpv(page_url.clone()));
+                        actions.push(ChromeAction::PlayMpv(adblock::strip_tracking(page_url.clone())));
                         close_menu = true;
                     }
                 });

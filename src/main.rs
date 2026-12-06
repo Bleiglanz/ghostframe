@@ -6,6 +6,7 @@ mod chrome;
 mod delegate;
 mod persona;
 
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::fmt::Write as _;
 use std::process::{Command, Stdio};
@@ -13,6 +14,7 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
+use arboard::{Clipboard, ImageData};
 use dpi::PhysicalSize;
 use egui_glow::EguiGlow;
 use euclid::Scale;
@@ -24,8 +26,8 @@ use hyper_util::rt::TokioExecutor;
 use servo::{
     Code, DevicePoint, EventLoopWaker, InputEvent, JSValue, Key, KeyState, KeyboardEvent, Location,
     Modifiers, MouseButton as ServoMouseButton, MouseButtonAction, MouseButtonEvent,
-    MouseMoveEvent, NamedKey, OffscreenRenderingContext, Preferences, RenderingContext, Servo,
-    ServoBuilder, UserContentManager, UserScript, WebViewBuilder, WheelDelta, WheelEvent,
+    MouseMoveEvent, NamedKey, OffscreenRenderingContext, Preferences, RenderingContext, RgbaImage,
+    Servo, ServoBuilder, UserContentManager, UserScript, WebViewBuilder, WheelDelta, WheelEvent,
     WheelMode, WindowRenderingContext,
 };
 use url::Url;
@@ -111,17 +113,17 @@ fn parse_input(raw: &str) -> Url {
     if let Ok(mut u) = Url::parse(s) {
         if u.scheme() == "http" {
             let _ = u.set_scheme("https");
-            return u;
+            return adblock::strip_tracking(u);
         }
         if matches!(u.scheme(), "https" | "about" | "data") {
-            return u;
+            return adblock::strip_tracking(u);
         }
     }
     if !s.contains(char::is_whitespace)
         && (s.contains('.') || s == "localhost")
         && let Ok(u) = Url::parse(&format!("https://{s}"))
     {
-        return u;
+        return adblock::strip_tracking(u);
     }
     let encoded = percent_encode(s.as_bytes(), true);
     Url::parse(&format!("https://duckduckgo.com/?q={encoded}")).expect("valid search URL")
@@ -188,6 +190,7 @@ fn fetch_source_https(url: &Url, user_agent: &str) -> Result<Vec<u8>, String> {
 enum AppEvent {
     Wake,
     OpenSource { title: String, data_url: Url },
+    Screenshot(RgbaImage),
 }
 
 #[derive(Clone)]
@@ -213,8 +216,10 @@ struct Running {
     window: Rc<Window>,
     waker: Waker,
     persona: Persona,
+    clipboard: Option<Clipboard>,
     mods: ModifiersState,
     mouse: DevicePoint,
+    cursor_x: f64,
     cursor_y: f64,
 }
 
@@ -332,9 +337,28 @@ impl Running {
         );
     }
 
+    fn take_screenshot_to_clipboard(&self) {
+        let Some(wv) = self.state.borrow().active_tab().map(|t| t.webview.clone()) else {
+            return;
+        };
+        let proxy = self.waker.0.clone();
+        wv.take_screenshot(None, move |res| match res {
+            Ok(img) => {
+                let _ = proxy.send_event(AppEvent::Screenshot(img));
+            }
+            Err(err) => vlog!("[screenshot] capture failed: {err:?}"),
+        });
+    }
+
     fn panic_nuke(&mut self) {
-        self.state.borrow_mut().context_menu = None;
-        self.state.borrow_mut().tabs.clear();
+        {
+            let mut s = self.state.borrow_mut();
+            s.context_menu = None;
+            s.status_text = None;
+            s.find_query = None;
+            s.tabs.clear();
+        }
+        adblock::reset_blocked_count();
         let (servo, ucm, persona) = build_servo(self.waker.clone());
         self.ucm = ucm;
         self.servo = servo;
@@ -378,6 +402,14 @@ impl Running {
                 ChromeAction::OpenNewTab(url) => self.spawn_tab(url, None),
                 ChromeAction::ViewSource(url) => self.spawn_source_tab(url),
                 ChromeAction::PlayMpv(url) => self.launch_mpv(&url),
+                ChromeAction::Find { query, backwards } => {
+                    if !query.is_empty()
+                        && let Some(t) = self.state.borrow().active_tab()
+                    {
+                        let script = format!("window.find({query:?}, false, {backwards}, true)");
+                        t.webview.evaluate_javascript(script, |_| {});
+                    }
+                }
                 ChromeAction::SwitchTab(i) => self.state.borrow_mut().switch_tab(i),
                 ChromeAction::CloseTab(i) => {
                     if self.state.borrow_mut().close_tab(i) {
@@ -397,12 +429,12 @@ impl Running {
         if event.state != ElementState::Pressed {
             return false;
         }
-        if matches!(event.logical_key, WinitKey::Named(WinitNamedKey::Escape))
-            && self.state.borrow().context_menu.is_some()
-        {
-            self.state.borrow_mut().context_menu = None;
-            self.window.request_redraw();
-            return true;
+        if matches!(event.logical_key, WinitKey::Named(WinitNamedKey::Escape)) {
+            let mut s = self.state.borrow_mut();
+            if s.context_menu.take().is_some() || s.find_query.take().is_some() {
+                self.window.request_redraw();
+                return true;
+            }
         }
         let cmd = self.mods.control_key() || self.mods.super_key();
         match &event.logical_key {
@@ -410,6 +442,13 @@ impl Running {
                 let mut s = self.state.borrow_mut();
                 s.focus_url = true;
                 s.select_url = true;
+            }
+            WinitKey::Character(c) if cmd && c.eq_ignore_ascii_case("f") => {
+                let mut s = self.state.borrow_mut();
+                if s.find_query.is_none() {
+                    s.find_query = Some(String::new());
+                }
+                s.focus_find = true;
             }
             WinitKey::Character(c) if cmd && c.eq_ignore_ascii_case("t") => {
                 self.spawn_tab(parse_input(HOME_URL), None);
@@ -422,6 +461,46 @@ impl Running {
             }
             WinitKey::Character(c) if cmd && c.eq_ignore_ascii_case("r") => {
                 self.apply_actions(vec![ChromeAction::Reload]);
+            }
+            WinitKey::Character(c) if cmd && self.mods.shift_key() && c.eq_ignore_ascii_case("s") => {
+                self.take_screenshot_to_clipboard();
+            }
+            WinitKey::Character(c) if cmd && matches!(c.as_str(), "+" | "=") => {
+                if let Some(t) = self.state.borrow().active_tab() {
+                    t.webview.set_page_zoom((t.webview.page_zoom() + 0.1).min(3.0));
+                }
+            }
+            WinitKey::Character(c) if cmd && c.as_str() == "-" => {
+                if let Some(t) = self.state.borrow().active_tab() {
+                    t.webview.set_page_zoom((t.webview.page_zoom() - 0.1).max(0.3));
+                }
+            }
+            WinitKey::Character(c) if cmd && c.as_str() == "0" => {
+                if let Some(t) = self.state.borrow().active_tab() {
+                    t.webview.set_page_zoom(1.0);
+                }
+            }
+            WinitKey::Character(c)
+                if cmd && c.len() == 1 && c.as_bytes()[0].is_ascii_digit() && c.as_str() != "0" =>
+            {
+                let mut s = self.state.borrow_mut();
+                if !s.tabs.is_empty() {
+                    let n = usize::from(c.as_bytes()[0] - b'1');
+                    let idx = if n == 8 { s.tabs.len() - 1 } else { n.min(s.tabs.len() - 1) };
+                    s.switch_tab(idx);
+                }
+            }
+            WinitKey::Named(WinitNamedKey::Tab) if cmd => {
+                let mut s = self.state.borrow_mut();
+                let len = s.tabs.len();
+                if len > 1 {
+                    let next = if self.mods.shift_key() {
+                        (s.active + len - 1) % len
+                    } else {
+                        (s.active + 1) % len
+                    };
+                    s.switch_tab(next);
+                }
             }
             WinitKey::Named(WinitNamedKey::F5) => self.apply_actions(vec![ChromeAction::Reload]),
             WinitKey::Named(WinitNamedKey::ArrowLeft) if self.mods.alt_key() => {
@@ -478,14 +557,15 @@ fn to_servo_key(event: &KeyEvent, mods: ModifiersState) -> KeyboardEvent {
 }
 
 enum App {
-    Initial(Waker),
+    Initial(Waker, Vec<Url>),
     Running(Box<Running>),
     Closed,
 }
 
 impl ApplicationHandler<AppEvent> for App {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
-        let Self::Initial(waker) = self else { return };
+        let Self::Initial(waker, initial_urls) = self else { return };
+        let initial_urls = std::mem::take(initial_urls);
         let window = Rc::new(
             event_loop
                 .create_window(
@@ -523,11 +603,19 @@ impl ApplicationHandler<AppEvent> for App {
             window,
             waker: waker.clone(),
             persona,
+            clipboard: None,
             mods: ModifiersState::empty(),
             mouse: DevicePoint::zero(),
+            cursor_x: 0.0,
             cursor_y: 0.0,
         };
-        running.spawn_tab(parse_input(HOME_URL), None);
+        if initial_urls.is_empty() {
+            running.spawn_tab(parse_input(HOME_URL), None);
+        } else {
+            for url in initial_urls {
+                running.spawn_tab(url, None);
+            }
+        }
         *self = Self::Running(Box::new(running));
     }
 
@@ -536,6 +624,25 @@ impl ApplicationHandler<AppEvent> for App {
         match event {
             AppEvent::Wake => r.servo.spin_event_loop(),
             AppEvent::OpenSource { title, data_url } => r.spawn_tab(data_url, Some(title)),
+            AppEvent::Screenshot(img) => {
+                let (w, h) = (img.width() as usize, img.height() as usize);
+                if r.clipboard.is_none() {
+                    r.clipboard = Clipboard::new().ok();
+                }
+                if let Some(cb) = &mut r.clipboard {
+                    let data = ImageData {
+                        width: w,
+                        height: h,
+                        bytes: Cow::Owned(img.into_raw()),
+                    };
+                    match cb.set_image(data) {
+                        Ok(()) => vlog!("[screenshot] copied {w}x{h} to clipboard (RAM-only)"),
+                        Err(err) => vlog!("[screenshot] clipboard error: {err}"),
+                    }
+                } else {
+                    vlog!("[screenshot] clipboard unavailable");
+                }
+            }
         }
     }
 
@@ -579,12 +686,22 @@ impl ApplicationHandler<AppEvent> for App {
                 return;
             }
             WindowEvent::KeyboardInput { ref event, .. } if r.handle_shortcut(event) => return,
-            WindowEvent::CursorMoved { position, .. } => r.cursor_y = position.y,
+            WindowEvent::CursorMoved { position, .. } => {
+                r.cursor_x = position.x;
+                r.cursor_y = position.y;
+            }
             _ => {}
         }
 
-        let top_px = f64::from(TOOLBAR_HEIGHT) * r.window.scale_factor();
-        let menu_open = r.state.borrow().context_menu.is_some();
+        let scale = r.window.scale_factor();
+        let top_px = f64::from(TOOLBAR_HEIGHT) * scale;
+        let (menu_open, find_open) = {
+            let s = r.state.borrow();
+            (s.context_menu.is_some(), s.find_query.is_some())
+        };
+        let in_find_bar = find_open
+            && r.cursor_y < top_px + 60.0 * scale
+            && r.cursor_x > f64::from(r.window.inner_size().width) - 300.0 * scale;
         let is_pointer = matches!(
             event,
             WindowEvent::CursorMoved { .. }
@@ -594,7 +711,7 @@ impl ApplicationHandler<AppEvent> for App {
         let is_key = matches!(event, WindowEvent::KeyboardInput { .. });
 
         let send_to_egui = if is_pointer {
-            r.cursor_y < top_px || menu_open
+            r.cursor_y < top_px || menu_open || in_find_bar
         } else if is_key {
             r.egui.egui_ctx.egui_wants_keyboard_input()
         } else {
@@ -692,15 +809,20 @@ impl ApplicationHandler<AppEvent> for App {
 }
 
 fn main() {
-    if std::env::args().skip(1).any(|a| a == "--verbose" || a == "-v") {
-        VERBOSE.store(true, Ordering::Relaxed);
+    let mut initial_urls = Vec::new();
+    for arg in std::env::args().skip(1) {
+        if arg == "--verbose" || arg == "-v" {
+            VERBOSE.store(true, Ordering::Relaxed);
+        } else if !arg.starts_with('-') {
+            initial_urls.push(parse_input(&arg));
+        }
     }
     harden_process();
     if let Err(err) = rustls::crypto::aws_lc_rs::default_provider().install_default() {
         vlog!("[tls] crypto provider install note: {err:?}");
     }
     let event_loop = EventLoop::with_user_event().build().expect("event loop");
-    let mut app = App::Initial(Waker(event_loop.create_proxy()));
+    let mut app = App::Initial(Waker(event_loop.create_proxy()), initial_urls);
     if let Err(err) = event_loop.run_app(&mut app) {
         vlog!("[event_loop] exited with error: {err}");
     }

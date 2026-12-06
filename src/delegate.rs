@@ -60,6 +60,9 @@ pub struct BrowserState {
     pub url_input: String,
     pub focus_url: bool,
     pub select_url: bool,
+    pub find_query: Option<String>,
+    pub focus_find: bool,
+    pub status_text: Option<String>,
     pub context_menu: Option<ContextMenuState>,
 }
 
@@ -71,6 +74,9 @@ impl BrowserState {
             url_input: home_url.to_owned(),
             focus_url: false,
             select_url: false,
+            find_query: None,
+            focus_find: false,
+            status_text: None,
             context_menu: None,
         }
     }
@@ -98,6 +104,7 @@ impl BrowserState {
         if idx < self.tabs.len() {
             self.active = idx;
             self.url_input = self.tabs[idx].url.to_string();
+            self.status_text = None;
             self.context_menu = None;
         }
     }
@@ -105,6 +112,7 @@ impl BrowserState {
     pub fn close_tab(&mut self, idx: usize) -> bool {
         if idx < self.tabs.len() {
             self.tabs.remove(idx);
+            self.status_text = None;
             self.context_menu = None;
             if self.tabs.is_empty() {
                 self.active = 0;
@@ -151,6 +159,14 @@ impl WebViewDelegate for GhostDelegate {
                 .unwrap_or_else(|| tab.url.host_str().unwrap_or("Tab").to_owned());
         }
         self.window.request_redraw();
+    }
+
+    fn notify_status_text_changed(&self, webview: WebView, text: Option<String>) {
+        let mut s = self.state.borrow_mut();
+        if s.active_tab().is_some_and(|t| t.webview == webview) {
+            s.status_text = text.filter(|t| !t.trim().is_empty());
+            self.window.request_redraw();
+        }
     }
 
     fn notify_history_changed(&self, webview: WebView, entries: Vec<Url>, current: usize) {

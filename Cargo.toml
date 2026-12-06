@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+arboard = { version = "3", features = ["wayland-data-control"] }
 dpi = "0.1"
 egui = { version = "0.38", features = ["default_fonts"] }
 egui_glow = { version = "0.38", features = ["winit", "clipboard", "wayland", "x11"] }

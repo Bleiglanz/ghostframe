@@ -1,6 +1,6 @@
 # GhostFrame
 
-**A single-binary, zero-disk, paranoid-grade ephemeral web browser written in ~1,235 lines of auditable Rust.**
+**A single-binary, zero-disk, paranoid-grade ephemeral web browser written in ~1,582 lines of auditable Rust.**
 
 Backed by the [Servo](https://servo.org) engine (`v0.9.0`), `winit`, and an `egui` + `egui_glow` 40px top bar — built so a human can read the entire browser source in ten minutes and verify every claim with `strace`.
 
@@ -13,13 +13,14 @@ Backed by the [Servo](https://servo.org) engine (`v0.9.0`), `winit`, and an `egu
 | **Zero Disk Writes** | Never passes a persistent path to Servo (`storage_directory: None`, `cache_directory: None`). Redirects `TMPDIR=/dev/shm` (`tmpfs` RAM) and disables GPU shader disk caches (`MESA_SHADER_CACHE_DISABLE=true`, `__GL_SHADER_DISK_CACHE=0`) before any thread spawns. Zero `File::create`, `OpenOptions`, or database code in `src/`. Verified with `strace`. |
 | **Process Memory Hardening** | Sets `RLIMIT_CORE = 0`, Linux `prctl(PR_SET_DUMPABLE, 0)` (blocks core dumps and `ptrace` inspection), and calls `mlockall` at startup (`MCL_CURRENT \| MCL_FUTURE` when `RLIMIT_MEMLOCK` is unlimited, safely falling back to `MCL_CURRENT` when finite so SpiderMonkey's `PROT_NONE` guard arenas don't `EAGAIN`). |
 | **Hardened TLS & HTTPS-Only** | Pure-Rust `rustls` + `aws-lc-rs` (TLS 1.2 & TLS 1.3 only, AEAD + forward secrecy). Trusts **only the 112 baked-in Mozilla NSS root CAs** (`network_use_webpki_roots = true`) — immune to host `/etc/ssl/certs` or `$SSL_CERT_FILE` MITM injection, with zero CA disk reads. Strict HTTPS-only (`network_enforce_tls_enabled = true`, including `localhost` and `.onion`). |
-| **Invisible Pi-Hole Adblocker** | **80,608** deduplicated StevenBlack ad/tracker/malware domains compiled directly into the binary via `include_str!("blocklist.txt")`. Intercepted in both `WebViewDelegate` and `ServoDelegate` (even after Panic Nuke) and cancelled (`LoadCancelled`) before a single packet leaves the machine. Zero UI, zero config, zero runtime fetches. |
-| **WebGL 2 + Random Browser Persona** | Full hardware-accelerated WebGL & WebGL 2 (`servo-webgl` + `mozangle`, `dom_webgl2_enabled = true`) paired with per-session random mainstream desktop persona spoofing (Chrome/Win10, Chrome/macOS, Chrome/Linux, Firefox/Win10, Firefox/Linux, Edge/Win10): coherent HTTP `User-Agent`, `navigator.platform`/`vendor`/`hardwareConcurrency`, and masked WebGL `UNMASKED_VENDOR`/`UNMASKED_RENDERER` strings via `UserContentManager` — re-randomized on every launch and Panic Nuke. *(Note: defeats passive UA/navigator/GPU fingerprinting; active JS-engine or TLS JA3/JA4 fingerprinters can still distinguish Servo/`rustls`.)* |
+| **Invisible Pi-Hole Adblocker & Tracker Stripper** | **80,608** deduplicated StevenBlack ad/tracker/malware domains compiled directly into the binary via `include_str!("blocklist.txt")`. Intercepted in both `WebViewDelegate` and `ServoDelegate` (even after Panic Nuke) and cancelled (`LoadCancelled`) before a single packet leaves the machine, with a subtle live `[N]` session block counter in the top bar. Automatically strips `utm_*`, `fbclid`, `gclid`, `mc_eid`, `igsh`, `si`, etc. from URLs on navigation, right-click open, copy, source view, and `mpv` launch. |
+| **WebGL 2 + Random Persona & Canvas Noise** | Full hardware-accelerated WebGL & WebGL 2 (`servo-webgl` + `mozangle`, `dom_webgl2_enabled = true`) paired with per-session random mainstream desktop persona spoofing (Chrome/Win10, Chrome/macOS, Chrome/Linux, Firefox/Win10, Firefox/Linux, Edge/Win10): coherent HTTP `User-Agent`, `navigator.platform`/`vendor`/`hardwareConcurrency`, masked WebGL `UNMASKED_VENDOR`/`UNMASKED_RENDERER` strings, and per-session deterministic 1-LSB canvas fingerprint noise via `UserContentManager` — re-randomized on every launch and Panic Nuke. *(Note: defeats passive UA/navigator/GPU/canvas fingerprinting; active JS-engine or TLS JA3/JA4 fingerprinters can still distinguish Servo/`rustls`.)* |
 | **Safe Raw Source Viewer** | Right-click any link or page → **Show source in new tab**. Fetches raw bytes over HTTPS-only using baked-in `webpki-roots` and the session's persona `User-Agent` (2 MiB RAM cap, respects adblocker, **zero JS execution**, zero disk I/O) and opens it in a new tab as `data:text/plain`. |
 | **External RAM-Only Video (`mpv`)** | Zero GStreamer / codec libraries linked into the browser binary. Right-click any video link or page → **Play in mpv (RAM-only)** spawns `mpv --no-config --no-resume-playback --cache=yes --cache-on-disk=no --ytdl-raw-options=no-cache-dir= -- <https-url>` (respecting HTTPS-only, adblocker, and persona UA). If `mpv` isn't installed, GhostFrame opens an in-tab setup help page. |
-| **Panic Nuke (`Ctrl+Shift+Delete`)** | Instantly drops all `WebView`s, destroys and re-instantiates a brand-new `Servo` engine in RAM with a newly rolled browser persona, and opens a fresh DuckDuckGo tab. |
+| **RAM-Only Screenshots (`Ctrl+Shift+S`)** | Captures the active viewport via Servo's `take_screenshot()` and copies the RGBA image straight to the Wayland/X11 clipboard in RAM (`arboard`) — zero PNG files ever hit disk. |
+| **Panic Nuke (`Ctrl+Shift+Delete`)** | Instantly drops all `WebView`s, resets the blocked counter & find bar, destroys and re-instantiates a brand-new `Servo` engine in RAM with a newly rolled browser persona & canvas seed, and opens a fresh DuckDuckGo tab. |
 | **Zero Bloat** | No settings menu, no profiles, no history, no bookmarks, no extensions, no telemetry, no devtools, no GStreamer, no multiprocess sprawl, no download folder writes. |
-| **Human-Auditable Codebase** | **1,235 lines of Rust** (Edition 2024) across 5 files, passing `#![deny(clippy::all)]` and `#![warn(clippy::pedantic)]` with zero warnings. |
+| **Human-Auditable Codebase** | **1,582 lines of Rust** (Edition 2024) across 5 files, passing `#![deny(clippy::all)]` and `#![warn(clippy::pedantic)]` with zero warnings. |
 
 ---
 
@@ -27,11 +28,11 @@ Backed by the [Servo](https://servo.org) engine (`v0.9.0`), `winit`, and an `egu
 
 ```text
 src/
-├── main.rs        (667 lines)  Hardening, HTTPS-only Servo builder, event loop, shortcuts, raw source & mpv launch
-├── chrome.rs      (223 lines)  40px egui top bar, floating context menu, auto-hiding overlay scrollbar
-├── delegate.rs    (215 lines)  Tab/BrowserState, WebViewDelegate & ServoDelegate, right-click context menu
-├── persona.rs      (99 lines)  Per-session random mainstream browser persona + WebGL/navigator spoof script
-├── adblock.rs      (31 lines)  O(1) suffix-matching Pi-hole domain blocker
+├── main.rs        (829 lines)  Hardening, HTTPS-only Servo builder, CLI URLs, shortcuts, zoom, screenshots, raw source & mpv launch
+├── chrome.rs      (297 lines)  40px egui top bar, [N] block counter, Ctrl+F find bar, hover URL pill, context menu & overlay scrollbar
+├── delegate.rs    (254 lines)  Tab/BrowserState, WebViewDelegate & ServoDelegate, hover status & right-click context menu
+├── persona.rs     (124 lines)  Per-session random mainstream browser persona + WebGL/navigator/canvas spoof script
+├── adblock.rs      (78 lines)  O(1) suffix-matching Pi-hole domain blocker, counter & URL tracking-param stripper
 └── blocklist.txt (80,608 domains)  Deduplicated StevenBlack hosts baked into the binary
 ```
 
@@ -39,20 +40,25 @@ src/
 
 ## Controls & Shortcuts
 
-- **Top 40px bar:** `<` Back · `>` Forward · `R`/`X` Reload/Stop · `H` Home (`https://duckduckgo.com`) · URL / DuckDuckGo search input · Tab strip (`x` close, `+` new tab)
-- **Right-click menu:** Open link in new tab · Show link source in new tab · Play link in mpv (RAM-only) · Show page source in new tab · Play page in mpv (RAM-only)
+- **Top 40px bar:** `<` Back · `>` Forward · `R`/`X` Reload/Stop · `H` Home (`https://duckduckgo.com`) · URL / DuckDuckGo search input · `[N]` blocked-request counter · Tab strip (`x` close, `+` new tab)
+- **Anti-phishing hover pill:** Hovering any link displays its real destination URL in the bottom-left corner before you click
+- **Right-click menu:** Open link in new tab · Copy clean link · Show link source in new tab · Play link in mpv (RAM-only) · Copy clean page URL · Show page source in new tab · Play page in mpv (RAM-only)
 - **Optional media setup:** To use *Play in mpv (RAM-only)*, install `mpv` and `yt-dlp` on your system (e.g. `sudo apt install mpv yt-dlp`). GhostFrame itself stays a zero-extra-dependency binary.
 - **Dynamic scrollbar:** Thin 6px auto-hiding `egui` overlay thumb on the right edge (fades out after 1.2s)
 
 | Shortcut | Action |
 |---|---|
 | `Ctrl+L` / `Cmd+L` | Focus and select URL bar |
+| `Ctrl+F` / `Cmd+F` | Open in-page find bar (`Enter` next, `Shift+Enter` prev, `Esc` close) |
 | `Ctrl+T` / `Cmd+T` | New Home tab (`https://duckduckgo.com`) |
 | `Ctrl+W` / `Cmd+W` | Close active tab (spawns fresh Home tab if last) |
+| `Ctrl+1..9` / `Ctrl+Tab` / `Ctrl+Shift+Tab` | Switch tabs by index or cycle next/previous |
+| `Ctrl++` / `Ctrl+-` / `Ctrl+0` | Zoom in / zoom out / reset zoom |
+| `Ctrl+Shift+S` | **RAM-only screenshot** of active viewport straight to clipboard |
 | `Alt+Left` / `Alt+Right` | Back / Forward |
 | `F5` / `Ctrl+R` | Reload active tab |
 | `Ctrl+Shift+Delete` | **Panic Nuke** — wipe all tabs, re-instantiate Servo & roll new persona |
-| `Escape` | Dismiss context menu / unfocus URL bar |
+| `Escape` | Dismiss context menu / find bar / unfocus URL bar |
 
 ---
 
@@ -70,8 +76,9 @@ cargo clippy --release --no-deps -- -D warnings
 # Build stripped single binary (~98 MiB, ThinLTO, opt-level = "z")
 cargo build --release -j 4
 
-# Run (silent by default; pass --verbose or -v to emit Servo/console/adblock/mpv diagnostics to stderr)
+# Run (silent by default; pass URLs as args and/or --verbose / -v for stderr diagnostics)
 ./target/release/ghostframe
+./target/release/ghostframe https://example.com https://threejs.org/examples/
 ./target/release/ghostframe --verbose
 ```
 
@@ -121,6 +128,7 @@ GhostFrame stands on the shoulders of extraordinary open-source projects. Every 
 | [`url`](https://github.com/servo/rust-url) | `2.5.9` | MIT / Apache-2.0 | WHATWG URL parser | The rust-url / Servo Developers |
 | [`euclid`](https://github.com/servo/euclid) | `0.22.14` | MIT / Apache-2.0 | 2D geometry types (`Size2D`, `Rect`, `Scale`) | The Servo Project Developers |
 | [`dpi`](https://github.com/rust-windowing/winit) | `0.1.2` | Apache-2.0 | Physical/logical pixel sizing types | Rust Windowing Contributors |
+| [`arboard`](https://github.com/1Password/arboard) | `3.7.0` | MIT / Apache-2.0 | RAM-only RGBA screenshot copy to Wayland/X11 clipboard | 1Password & arboard Contributors |
 | [`libc`](https://github.com/rust-lang/libc) | `0.2.191` | MIT / Apache-2.0 | Unix FFI for `setrlimit`, `mlockall`, and `prctl` | The Rust Project Developers |
 
 ### Core Engine Components & Embedded Data
