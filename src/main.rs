@@ -4,6 +4,7 @@
 mod adblock;
 mod chrome;
 mod delegate;
+mod persona;
 
 use std::cell::RefCell;
 use std::fmt::Write as _;
@@ -22,7 +23,8 @@ use servo::{
     Code, DevicePoint, EventLoopWaker, InputEvent, JSValue, Key, KeyState, KeyboardEvent, Location,
     Modifiers, MouseButton as ServoMouseButton, MouseButtonAction, MouseButtonEvent,
     MouseMoveEvent, NamedKey, OffscreenRenderingContext, Preferences, RenderingContext, Servo,
-    ServoBuilder, WebViewBuilder, WheelDelta, WheelEvent, WheelMode, WindowRenderingContext,
+    ServoBuilder, UserContentManager, UserScript, WebViewBuilder, WheelDelta, WheelEvent,
+    WheelMode, WindowRenderingContext,
 };
 use url::Url;
 use winit::application::ApplicationHandler;
@@ -34,6 +36,7 @@ use winit::window::{Window, WindowId};
 
 use crate::chrome::{ChromeAction, TOOLBAR_HEIGHT};
 use crate::delegate::{BrowserState, GhostDelegate, GhostServoDelegate, ScrollInfo};
+use crate::persona::Persona;
 
 const HOME_URL: &str = "https://duckduckgo.com";
 const MAX_SOURCE_BYTES: usize = 2 * 1024 * 1024;
@@ -101,12 +104,14 @@ fn parse_input(raw: &str) -> Url {
     Url::parse(&format!("https://duckduckgo.com/?q={encoded}")).expect("valid search URL")
 }
 
-fn build_servo(waker: Waker) -> Servo {
+fn build_servo(waker: Waker) -> (Servo, Rc<UserContentManager>, Persona) {
+    let p = persona::pick_random();
     let prefs = Preferences {
         network_use_webpki_roots: true,
         network_enforce_tls_enabled: true,
         network_enforce_tls_localhost: true,
         network_enforce_tls_onion: true,
+        user_agent: p.user_agent.to_owned(),
         ..Preferences::default()
     };
     let servo = ServoBuilder::default()
@@ -114,10 +119,12 @@ fn build_servo(waker: Waker) -> Servo {
         .event_loop_waker(Box::new(waker))
         .build();
     servo.set_delegate(Rc::new(GhostServoDelegate));
-    servo
+    let ucm = Rc::new(UserContentManager::new(&servo));
+    ucm.add_script(Rc::new(UserScript::new(p.spoof_script(), None)));
+    (servo, ucm, p)
 }
 
-fn fetch_source_https(url: &Url) -> Result<Vec<u8>, String> {
+fn fetch_source_https(url: &Url, user_agent: &str) -> Result<Vec<u8>, String> {
     if url.scheme() != "https" {
         return Err("Blocked: HTTPS-only mode refuses non-HTTPS source fetch.".into());
     }
@@ -136,8 +143,12 @@ fn fetch_source_https(url: &Url) -> Result<Vec<u8>, String> {
             .enable_http2()
             .build();
         let client: Client<_, Empty<Bytes>> = Client::builder(TokioExecutor::new()).build(https);
-        let uri: hyper::Uri = url.as_str().parse().map_err(|e| format!("bad URL: {e}"))?;
-        let resp = client.get(uri).await.map_err(|e| format!("fetch failed: {e}"))?;
+        let req = hyper::Request::builder()
+            .uri(url.as_str())
+            .header("user-agent", user_agent)
+            .body(Empty::new())
+            .map_err(|e| format!("bad request: {e}"))?;
+        let resp = client.request(req).await.map_err(|e| format!("fetch failed: {e}"))?;
         let collected = Limited::new(resp.into_body(), MAX_SOURCE_BYTES)
             .collect()
             .await
@@ -163,15 +174,17 @@ impl EventLoopWaker for Waker {
     }
 }
 
-// Field order ensures safe reverse GPU teardown: WebViews -> Servo -> EguiGlow -> GL ctx -> Window.
+// Field order ensures safe reverse GPU teardown: WebViews -> UCM -> Servo -> EguiGlow -> GL ctx -> Window.
 struct Running {
     delegate: Rc<GhostDelegate>,
     state: Rc<RefCell<BrowserState>>,
+    ucm: Rc<UserContentManager>,
     servo: Servo,
     egui: EguiGlow,
     ctx: Rc<OffscreenRenderingContext>,
     window: Rc<Window>,
     waker: Waker,
+    persona: Persona,
     mods: ModifiersState,
     mouse: DevicePoint,
     cursor_y: f64,
@@ -183,6 +196,7 @@ impl Running {
         let wv = WebViewBuilder::new(&self.servo, self.ctx.clone())
             .url(url.clone())
             .hidpi_scale_factor(Scale::new(self.window.scale_factor() as f32))
+            .user_content_manager(self.ucm.clone())
             .delegate(self.delegate.clone())
             .build();
         self.state.borrow_mut().push_tab(wv, url, title);
@@ -191,9 +205,10 @@ impl Running {
 
     fn spawn_source_tab(&self, url: Url) {
         let proxy = self.waker.0.clone();
+        let ua = self.persona.user_agent;
         let title = format!("source: {}", url.host_str().unwrap_or("page"));
         std::thread::spawn(move || {
-            let body = match fetch_source_https(&url) {
+            let body = match fetch_source_https(&url, ua) {
                 Ok(bytes) => bytes,
                 Err(msg) => msg.into_bytes(),
             };
@@ -237,7 +252,10 @@ impl Running {
     fn panic_nuke(&mut self) {
         self.state.borrow_mut().context_menu = None;
         self.state.borrow_mut().tabs.clear();
-        self.servo = build_servo(self.waker.clone());
+        let (servo, ucm, persona) = build_servo(self.waker.clone());
+        self.ucm = ucm;
+        self.servo = servo;
+        self.persona = persona;
         self.spawn_tab(parse_input(HOME_URL), None);
     }
 
@@ -404,7 +422,7 @@ impl ApplicationHandler<AppEvent> for App {
         let _ = win_ctx.make_current();
         let ctx = Rc::new(win_ctx.offscreen_context(window.inner_size()));
         let egui = EguiGlow::new(event_loop, ctx.glow_gl_api(), None, None, false);
-        let servo = build_servo(waker.clone());
+        let (servo, ucm, persona) = build_servo(waker.clone());
         let state = Rc::new(RefCell::new(BrowserState::new(HOME_URL)));
         let delegate = Rc::new(GhostDelegate {
             window: window.clone(),
@@ -414,11 +432,13 @@ impl ApplicationHandler<AppEvent> for App {
         let running = Running {
             delegate,
             state,
+            ucm,
             servo,
             egui,
             ctx,
             window,
             waker: waker.clone(),
+            persona,
             mods: ModifiersState::empty(),
             mouse: DevicePoint::zero(),
             cursor_y: 0.0,

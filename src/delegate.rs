@@ -162,10 +162,13 @@ impl WebViewDelegate for GhostDelegate {
     }
 
     fn request_create_new(&self, parent: WebView, request: CreateNewWebViewRequest) {
-        let wv = request
+        let mut builder = request
             .builder(self.ctx.clone())
-            .delegate(parent.delegate())
-            .build();
+            .delegate(parent.delegate());
+        if let Some(ucm) = parent.user_content_manager() {
+            builder = builder.user_content_manager(ucm);
+        }
+        let wv = builder.build();
         let url = wv
             .url()
             .unwrap_or_else(|| Url::parse("about:blank").expect("valid URL"));

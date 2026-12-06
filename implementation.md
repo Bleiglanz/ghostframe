@@ -10,3 +10,4 @@
 - [x] **Step 8:** Add built-in invisible Pi-hole-style adblocker (`src/adblock.rs` + StevenBlack `src/blocklist.txt`) wired into `WebViewDelegate` and `ServoDelegate`.
 - [x] **Step 9:** Verify with `cargo clippy --release --no-deps -- -D warnings` and build release binary (`cargo build --release -j 4`).
 - [x] **Step 10:** Fix top-bar `egui` `default_fonts`, link click routing, and clean GPU shutdown (`SIGSEGV`); add right-click context menu (Open Link + Raw HTTPS Show Source), dynamic auto-hiding overlay scrollbar, and baked-in Mozilla `webpki-roots` + HTTPS-only TLS hardening.
+- [x] **Step 11:** Fix Servo `subresource_integrity.rs` panic on blocked scripts (`403 Forbidden` + `.finish()`), enable WebGL (`servo-webgl` + `mozangle`), add per-session random mainstream browser persona (`src/persona.rs`), and add full 925-crate SBOM & Credits to `README.md`.
