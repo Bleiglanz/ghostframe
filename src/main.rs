@@ -205,7 +205,14 @@ fn parse_input(raw: &str) -> Url {
 fn build_servo(waker: Waker) -> (Servo, Rc<UserContentManager>, Persona) {
     let p = persona::pick_random();
     let prefs = Preferences {
+        dom_adoptedstylesheet_enabled: true,
+        dom_cookiestore_enabled: true,
+        dom_indexeddb_enabled: true,
         dom_intersection_observer_enabled: true,
+        dom_offscreen_canvas_enabled: true,
+        dom_storage_manager_api_enabled: true,
+        dom_visual_viewport_enabled: true,
+        dom_web_animations_enabled: true,
         dom_webgl2_enabled: true,
         intl_locale_override: "en-US".to_owned(),
         network_use_webpki_roots: true,
