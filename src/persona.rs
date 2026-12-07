@@ -133,6 +133,12 @@ if(HC.prototype.toBlob){{
 const origBlob=HC.prototype.toBlob;
 HC.prototype.toBlob=function(...a){{
 try{{return origBlob.apply(cloneNoisy(this),a);}}catch{{return origBlob.apply(this,a);}}}};}}}}
+const AP=globalThis.Animation&&Animation.prototype;
+if(AP){{
+for(const m of ['play','pause','cancel','finish','reverse','commitStyles','updatePlaybackRate']){{
+if(typeof AP[m]!=='function')AP[m]=function(){{}};}}
+for(const p of ['ready','finished']){{
+if(!(p in AP))def(AP,p,Promise.resolve());}}}}
 }})();",
             plat = self.platform,
             vend = self.vendor,
