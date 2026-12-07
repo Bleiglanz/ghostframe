@@ -4,7 +4,12 @@
 
 Backed by the [Servo](https://servo.org) engine (`v0.9.0`), `winit`, and an `egui` + `egui_glow` 40px top bar — built so a human can read the entire browser source in ten minutes and verify every claim with `strace`.
 
-**Cloudflare may not like this browser. Use only if you know what you are doing.**
+**Cloudflare and strict anti-bot gates (e.g. DataDome / NYTimes) may not like this browser. Use only if you know what you are doing.**
+
+> **Why strict anti-bot WAFs may block GhostFrame:**
+> - **TLS fingerprint (JA3/JA4):** GhostFrame uses pure-Rust `rustls` + `aws-lc-rs`, whose TLS handshake differs from Firefox/Chrome's NSS/BoringSSL handshakes.
+> - **Zero-cookie ephemeral sessions & adblocking:** Every launch (and `NUKE`) starts with zero prior cookies/reputation and cancels third-party tracker/telemetry scripts.
+> - **Engine differences:** Servo's DOM/JS surface still differs from mainstream Chrome and Firefox, and GhostFrame intentionally does not attempt to bypass anti-bot challenges or CAPTCHAs. If a site presents a visible human-verification challenge, complete it manually or use a standard browser for sites behind strict anti-bot gates.
 
 ### Download Prebuilt Linux Binary (`v0.1.0`)
 
