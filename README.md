@@ -11,9 +11,9 @@ Backed by the [Servo](https://servo.org) engine (`v0.9.0`), `winit`, and an `egu
 > - **Zero-cookie ephemeral sessions & adblocking:** Every launch (and `NUKE`) starts with zero prior cookies/reputation and cancels third-party tracker/telemetry scripts.
 > - **Engine differences:** Servo's DOM/JS surface still differs from mainstream Chrome and Firefox, and GhostFrame intentionally does not attempt to bypass anti-bot challenges or CAPTCHAs. If a site presents a visible human-verification challenge, complete it manually or use a standard browser for sites behind strict anti-bot gates.
 
-### Download Prebuilt Linux Binary (`v0.1.0`)
+### Download Prebuilt Linux Binary (`v0.2.0`)
 
-- **Latest Linux x86_64 binary:** [ghostframe-linux-x86_64](https://github.com/Bleiglanz/ghostframe/releases/latest/download/ghostframe-linux-x86_64) ([v0.1.0 release](https://github.com/Bleiglanz/ghostframe/releases/tag/v0.1.0))
+- **Latest Linux x86_64 binary:** [ghostframe-linux-x86_64](https://github.com/Bleiglanz/ghostframe/releases/latest/download/ghostframe-linux-x86_64) ([v0.2.0 release](https://github.com/Bleiglanz/ghostframe/releases/tag/v0.2.0))
 - **SHA-256 checksum:** [SHA256SUMS.txt](https://github.com/Bleiglanz/ghostframe/releases/latest/download/SHA256SUMS.txt)
 
 ```bash
